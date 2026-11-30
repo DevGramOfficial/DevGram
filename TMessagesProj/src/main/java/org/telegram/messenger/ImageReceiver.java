@@ -33,7 +33,7 @@ import android.view.View;
 
 import androidx.annotation.Keep;
 
-import com.google.android.exoplayer2.util.Log;
+
 
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
@@ -60,6 +60,9 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     private boolean allowCrossfadeWithImage = true;
     private boolean allowDrawWhileCacheGenerating;
     private ArrayList<Decorator> decorators;
+    private long devgramAvatarUser;
+    private boolean devgramDrawingAvatar;
+    private org.telegram.ui.Components.DevGramAvatarDecor devgramAvatarDecor;
 
     public boolean updateThumbShaderMatrix() {
         if (currentThumbDrawable != null && thumbShader != null) {
@@ -511,6 +514,8 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
             }
         }
 
+        devgramAvatarUser=object instanceof TLRPC.User?((TLRPC.User)object).id:0;
+
     }
 
     public static File getAvatarLocalFile(int currentAccount, TLObject obj) {
@@ -590,6 +595,8 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
         if (ignoreImageSet) {
             return;
         }
+        long nextAvatar=parentObject instanceof TLRPC.User&&(thumb instanceof org.telegram.ui.Components.AvatarDrawable||imageFilter!=null&&(imageFilter.startsWith("50_50")||imageFilter.startsWith("100_100")||imageFilter.equals("avatar")))?((TLRPC.User)parentObject).id:0;
+        if(devgramAvatarUser!=nextAvatar&&devgramAvatarDecor!=null)devgramAvatarDecor.release();devgramAvatarUser=nextAvatar;
         if (crossfadeWithOldImage && setImageBackup != null && setImageBackup.isWebfileSet()) {
             setBackupImage();
         }
@@ -878,6 +885,7 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     }
 
     public void setImageBitmap(Drawable bitmap) {
+        devgramAvatarUser=0;if(devgramAvatarDecor!=null)devgramAvatarDecor.release();
         ImageLoader.getInstance().cancelLoadingForImageReceiver(this, true);
 
         if (crossfadeWithOldImage) {
@@ -1094,6 +1102,7 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     }
 
     public void clearImage() {
+        devgramAvatarUser=0;if(devgramAvatarDecor!=null)devgramAvatarDecor.release();
         for (int a = 0; a < 4; a++) {
             recycleBitmap(null, a);
         }
@@ -1122,9 +1131,10 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
             setImageBackup.parentObject = currentParentObject;
         }
         if (!ignoreNotifications) {
-            NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.didReplacedPhotoInMemCache);
-            NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.stopAllHeavyOperations);
-            NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.startAllHeavyOperations);
+            if (observersGroup != null) {
+                observersGroup.removeAllObservers();
+                observersGroup = null;
+            }
         }
         if (staticThumbDrawable instanceof AttachableDrawable) {
             ((AttachableDrawable) staticThumbDrawable).onDetachedFromWindow(this);
@@ -1184,6 +1194,8 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
         return false;
     }
 
+    private NotificationCenter.ObserversGroup observersGroup;
+
     public boolean onAttachedToWindow() {
         if (attachedToWindow) {
             return false;
@@ -1192,9 +1204,15 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
         currentOpenedLayerFlags = NotificationCenter.getGlobalInstance().getCurrentHeavyOperationFlags();
         currentOpenedLayerFlags &= ~currentLayerNum;
         if (!ignoreNotifications) {
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.didReplacedPhotoInMemCache);
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.stopAllHeavyOperations);
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.startAllHeavyOperations);
+            if (observersGroup != null) {
+                observersGroup.removeAllObservers();
+                observersGroup = null;
+            }
+            observersGroup = NotificationCenter.getGlobalInstance()
+                .createWeakObserversGroup(this)
+                .add(NotificationCenter.didReplacedPhotoInMemCache)
+                .add(NotificationCenter.stopAllHeavyOperations)
+                .add(NotificationCenter.startAllHeavyOperations);
         }
         if (setBackupImage()) {
             return true;
@@ -1871,6 +1889,10 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
     }
 
     public boolean draw(Canvas canvas, BackgroundThreadDrawHolder backgroundThreadDrawHolder) {
+        if(backgroundThreadDrawHolder==null&&!devgramDrawingAvatar&&org.telegram.ui.Components.DevGramAvatarDecor.eligible(this,devgramAvatarUser)){
+            if(devgramAvatarDecor==null)devgramAvatarDecor=new org.telegram.ui.Components.DevGramAvatarDecor();
+            devgramDrawingAvatar=true;try{return devgramAvatarDecor.draw(canvas,this,devgramAvatarUser,()->draw(canvas,null));}finally{devgramDrawingAvatar=false;}
+        }
         boolean result = false;
         if (gradientBitmap != null && currentImageKey != null) {
             canvas.save();
@@ -2550,13 +2572,10 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
 
     private void setRoundRadiusInternal(int[] value, boolean applyAvatarShape) {
         if (applyAvatarShape) {
+            // 12.9.3: форма углов аватара вынесена в AndroidUtilities.avatarShapedRadius
             final int corners = AndroidUtilities.avatarCornersType();
-            if (corners == AndroidUtilities.AVATAR_CORNERS_SQUARE) {
-                java.util.Arrays.fill(value, 0);
-            } else if (corners == AndroidUtilities.AVATAR_CORNERS_FORUM) {
-                for (int a = 0; a < value.length; a++) {
-                    value[a] = Math.round(value[a] * 0.64f);
-                }
+            for (int a = 0; a < value.length; a++) {
+                value[a] = AndroidUtilities.avatarShapedRadius(corners, value[a]);
             }
         }
 
@@ -3104,7 +3123,7 @@ public class ImageReceiver implements NotificationCenter.NotificationCenterDeleg
                         fileDrawable.stop();
                     }
                 } else {
-                    if (fileDrawable.getParents().isEmpty()) {
+                    if (!fileDrawable.hasParents()) {
                         fileDrawable.recycle();
                     }
                 }

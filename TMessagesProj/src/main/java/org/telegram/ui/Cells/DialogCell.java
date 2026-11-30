@@ -31,6 +31,7 @@ import android.graphics.Shader;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.Layout;
@@ -63,9 +64,10 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.ChatThemeController;
-import org.telegram.messenger.CodeHighlighting;
+import org.telegram.utils.code.highlight.CodeHighlighting;
 import org.telegram.messenger.ContactsController;
 import org.telegram.messenger.DevGramBadges;
+import org.telegram.messenger.DevGramFilterController;
 import org.telegram.messenger.DevGramStreaks;
 import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.DownloadController;
@@ -94,6 +96,7 @@ import org.telegram.tgnet.tl.TL_account;
 import org.telegram.tgnet.tl.TL_iv;
 import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.Adapters.DialogsAdapter;
 import org.telegram.ui.AvatarSpan;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
@@ -149,8 +152,10 @@ import java.util.Objects;
 import java.util.Stack;
 
 import me.vkryl.android.animator.BoolAnimator;
+import java.util.HashSet;
 
 public class DialogCell extends BaseCell implements StoriesListPlaceProvider.AvatarOverlaysView, Theme.Colorable {
+    private org.telegram.ui.Components.DevGramChatBadgeRenderer devgramImageBadge;
 
     public boolean collapsed;
     public boolean drawArchive = true;
@@ -168,8 +173,8 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     private boolean drawCommunityAvatar;
     private boolean isShareToStoryCell;
     public ShareDialogCell.RepostStoryDrawable repostStoryDrawable;
-    public int avatarStart = 11;
-    public int messagePaddingStart = 72;
+    public int avatarStart = org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist") ? 16 : 11;
+    public int messagePaddingStart = org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist") ? 80 : 72;
     public int heightDefault = 70;
     public int heightThreeLines = 76;
     public int addHeightForTags = 3;
@@ -302,6 +307,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         if (topic != null) {
             groupMessages = topic.groupedMessages;
         }
+        filterCurrentMessage();
         if (forumTopic != null && forumTopic.id == 1) {
             if (archivedChatsDrawable != null) {
                 archivedChatsDrawable.setCell(this);
@@ -350,6 +356,50 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
 
     @Override
     public void updateColors() {
+        try {
+            // only bound cells on screen (as the former DialogsActivity delegate did): pooled / unbound cells are rebuilt on bind
+            if (!isAttachedToWindow() || currentDialogId == 0 && customDialog == null) {
+                return;
+            }
+            update(0);
+        } catch (Exception e) {
+            FileLog.e(e);
+        }
+    }
+
+    @Override
+    public void addColorKeys(HashSet<Integer> colors) {
+        colors.add(Theme.key_chats_nameArchived);
+        colors.add(Theme.key_chats_message_threeLines);
+        colors.add(Theme.key_chats_message);
+        colors.add(Theme.key_chats_attachMessage);
+        colors.add(Theme.key_chats_name);
+        colors.add(Theme.key_chats_draft);
+        colors.add(Theme.key_chats_actionMessage);
+        colors.add(Theme.key_chats_nameMessage);
+        colors.add(Theme.key_windowBackgroundWhiteGrayText);
+        colors.add(Theme.key_windowBackgroundWhite);
+        colors.add(Theme.key_checkboxCheck);
+        colors.add(Theme.key_chats_archivePinBackground);
+        colors.add(Theme.key_chats_archiveBackground);
+        colors.add(Theme.key_dialogSwipeRemove);
+        colors.add(Theme.key_chats_pinnedOverlay);
+        colors.add(Theme.key_chats_secretName);
+        colors.add(Theme.key_chats_nameMessageArchived_threeLines);
+        colors.add(Theme.key_chats_nameMessage_threeLines);
+        colors.add(Theme.key_chats_nameMessageArchived);
+        colors.add(Theme.key_chats_messageArchived);
+        colors.add(Theme.key_chats_verifiedBackground);
+        colors.add(Theme.key_featuredStickers_addButton);
+        colors.add(Theme.key_featuredStickers_buttonText);
+        colors.add(Theme.key_chats_unreadCounterMuted);
+        colors.add(Theme.key_chats_unreadCounter);
+        colors.add(Theme.key_premiumGradient1);
+        colors.add(Theme.key_premiumGradient2);
+        colors.add(Theme.key_chats_onlineCircle);
+        colors.add(Theme.key_topics_unreadCounterMuted);
+        colors.add(Theme.key_topics_unreadCounter);
+        colors.add(Theme.key_chats_unreadCounterText);
     }
 
     private CommunityArrowDrawable communityArrowDrawable;
@@ -427,6 +477,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     private MessageObject message;
     private boolean isForum;
     private ArrayList<MessageObject> groupMessages;
+    private static final MessageObject[] devGramFilteredDummyMessages = new MessageObject[UserConfig.MAX_ACCOUNT_COUNT];
     private boolean clearingDialog;
     private CharSequence lastMessageString;
     private int dialogsType;
@@ -489,6 +540,38 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     protected int overrideSwipeActionStringId;
     protected RLottieDrawable overrideSwipeActionDrawable;
 
+    // DevGram: точные цвета фона свайп-действий из исходников Swiftgram/Telegram-iOS
+    // (submodules/TelegramPresentationData/Sources/DefaultDayPresentationTheme.swift,
+    // itemDisclosureActions: inactive/constructive/neutral2/destructive/accent).
+    private static final int DG_IOS_SWIPE_GRAY = 0xFFBCBCC3;   // inactive — архив, «прочитано»
+    private static final int DG_IOS_SWIPE_GREEN = 0xFF00C900;  // constructive — закрепить/открепить
+    private static final int DG_IOS_SWIPE_ORANGE = 0xFFF09A37; // neutral2 — заглушить/включить звук
+    private static final int DG_IOS_SWIPE_RED = 0xFFFF3824;    // destructive — удалить
+    private static final int DG_IOS_SWIPE_BLUE = 0xFF0088FF;   // accent — «не прочитано»
+
+    // Возвращает iOS-цвет для текущего свайп-действия, либо fallback вне iOS-режима
+    // и для случаев, которых нет в найденном iOS-спеке (архивная папка/PSA/community-ungroup).
+    private int dgIosSwipeColor(int fallback) {
+        if (!org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist")) {
+            return fallback;
+        }
+        if (currentDialogFolderId != 0 || promoDialog || folderId != 0 || ChatObject.isCommunity(chat)) {
+            return fallback;
+        }
+        final int action = SharedConfig.getChatSwipeAction(currentAccount);
+        if (action == SwipeGestureSettingsView.SWIPE_GESTURE_MUTE) {
+            return DG_IOS_SWIPE_ORANGE;
+        } else if (action == SwipeGestureSettingsView.SWIPE_GESTURE_DELETE) {
+            return DG_IOS_SWIPE_RED;
+        } else if (action == SwipeGestureSettingsView.SWIPE_GESTURE_READ) {
+            return (unreadCount > 0 || markUnread) ? DG_IOS_SWIPE_GRAY : DG_IOS_SWIPE_BLUE;
+        } else if (action == SwipeGestureSettingsView.SWIPE_GESTURE_PIN) {
+            return DG_IOS_SWIPE_GREEN;
+        } else {
+            return DG_IOS_SWIPE_GRAY;
+        }
+    }
+
     private int thumbsCount;
     private boolean hasVideoThumb;
     private Paint thumbBackgroundPaint;
@@ -546,6 +629,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     public StaticLayout nameLayout;
     private boolean nameLayoutFits;
     public float nameLayoutTranslateX;
+    private final org.telegram.ui.Components.DevGramNickColor.Cache devgramNickShader = new org.telegram.ui.Components.DevGramNickColor.Cache();
     private boolean nameLayoutEllipsizeLeft;
     private boolean nameLayoutEllipsizeByGradient;
     private Paint fadePaint;
@@ -599,6 +683,8 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     private int errorLeft;
 
     private boolean attachedToWindow;
+    private boolean devgramClanLayoutChanged;
+    private final org.telegram.ui.Components.DevGramClanTagDecoration devgramClan=new org.telegram.ui.Components.DevGramClanTagDecoration(this,()->{if(getMeasuredWidth()>0){this.devgramClanLayoutChanged=true;buildLayout();invalidate();}});
 
     private float reorderIconProgress;
     private boolean drawReorder;
@@ -611,6 +697,10 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     protected float xOffset;
 
     private boolean drawCount;
+    private boolean drawGramTransfer;
+    private int gramTransferLeft;
+    private LayerDrawable gramTransferDrawable;
+    private int gramTransferColor;
     private boolean drawCount2 = true;
     private int countTop;
     private int countLeft;
@@ -699,6 +789,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     }
 
     private final Theme.ResourcesProvider resourcesProvider;
+    private final AvatarSpan messageAvatarSpan;
 
     public DialogCell(DialogsActivity fragment, Context context, boolean needCheck, boolean forceThreeLines, int account, Theme.ResourcesProvider resourcesProvider) {
         super(context);
@@ -717,6 +808,8 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         }
         useForceThreeLines = forceThreeLines;
         currentAccount = account;
+        messageAvatarSpan = new AvatarSpan(this, currentAccount, 18);
+        messageAvatarSpan.needDrawShadow = false;
 
         emojiStatusView = new View(context) {
             @Override
@@ -728,7 +821,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         addView(emojiStatusView);
         emojiStatus = new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(emojiStatusView, dp(22));
         botVerification = new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(this, dp(17));
-        devgramBadgeEmoji = new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(this, dp(18));
+        devgramBadgeEmoji = new org.telegram.ui.Components.DevGramBadgeEmojiDrawable(this, dp(18), AnimatedEmojiDrawable.CACHE_TYPE_KEYBOARD, () -> Theme.dialogs_namePaint[paintIndex].getColor()); // DevGram: значок крутится постоянно
         avatarImage.setAllowLoadingOnAttachedOnly(true);
     }
 
@@ -826,12 +919,23 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         if (user != null && !user.self && user.status != null) {
             final int diff = user.status.expires - currentTime;
             if (diff > 0) {
-                cachedColorOnline = Theme.getColor(Theme.key_chats_onlineCircle);
+                // «В сети» — свой цвет, если задан, иначе цвет темы.
+                int c = MessagesController.getGlobalMainSettings().getInt("lastSeenColorOnline", 0);
+                cachedColorOnline = c != 0 ? c : Theme.getColor(Theme.key_chats_onlineCircle);
             } else if (MessagesController.getGlobalMainSettings().getBoolean("enableLastSeenDots", true)) {
-                cachedColorOnline = diff > -15 * 60 ? COLOR_LAST_SEEN_RECENT
-                    : diff > -30 * 60 ? COLOR_LAST_SEEN_MODERATE
-                    : diff > -60 * 60 ? COLOR_LAST_SEEN_STALE
-                    : 0;
+                // 3 уровня «был(а) недавно» — у каждого свой цвет (0 = дефолт-константа).
+                if (diff > -15 * 60) {
+                    int c = MessagesController.getGlobalMainSettings().getInt("lastSeenColor15", 0);
+                    cachedColorOnline = c != 0 ? c : COLOR_LAST_SEEN_RECENT;
+                } else if (diff > -30 * 60) {
+                    int c = MessagesController.getGlobalMainSettings().getInt("lastSeenColor30", 0);
+                    cachedColorOnline = c != 0 ? c : COLOR_LAST_SEEN_MODERATE;
+                } else if (diff > -60 * 60) {
+                    int c = MessagesController.getGlobalMainSettings().getInt("lastSeenColor60", 0);
+                    cachedColorOnline = c != 0 ? c : COLOR_LAST_SEEN_STALE;
+                } else {
+                    cachedColorOnline = 0;
+                }
             }
             if (cachedColorOnline != 0) {
                 cachedIsOnline = true;
@@ -902,6 +1006,8 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         if (message != null) {
             lastSendState = message.messageOwner.send_state;
         }
+        groupMessages = null;
+        filterCurrentMessage();
         update(0, animated);
     }
 
@@ -927,6 +1033,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         if (message != null) {
             lastSendState = message.messageOwner.send_state;
         }
+        filterCurrentMessage();
         update(0, animated);
     }
 
@@ -944,6 +1051,8 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
 
     @Override
     protected void onDetachedFromWindow() {
+        devgramClan.detach();
+        if(devgramImageBadge!=null)devgramImageBadge.release();
         super.onDetachedFromWindow();
         isSliding = false;
         drawRevealBackground = false;
@@ -986,6 +1095,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
 
     @Override
     protected void onAttachedToWindow() {
+        devgramClan.attach();
         super.onAttachedToWindow();
         avatarImage.onAttachedToWindow();
         for (int i = 0; i < thumbImage.length; ++i) {
@@ -1285,17 +1395,39 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     private static final float BADGE_DRAWABLE_SIZE = 16;
     private static final float BADGE_DRAWABLE_OFFSET = (BADGE_SIZE - BADGE_DRAWABLE_SIZE) / 2f;
 
+    private float devgramClanTagLeft(boolean muteVisible){
+        boolean rtl=LocaleController.isRTL;
+        float edge=nameLeft+nameLayoutTranslateX+(rtl?nameLayout.getLineLeft(0):nameLayout.getLineRight(0));
+        if(drawVerified)edge=rtl?Math.min(edge,Theme.dialogs_verifiedDrawable.getBounds().left):Math.max(edge,Theme.dialogs_verifiedDrawable.getBounds().right);
+        else if(drawPremium){
+            float left=nameMuteLeft-dp(emojiStatus!=null?2:1);
+            float right=emojiStatus!=null?nameMuteLeft+dp(20):left+PremiumGradient.getInstance().premiumStarDrawableMini.getIntrinsicWidth();
+            edge=rtl?Math.min(edge,left):Math.max(edge,right);
+        }else if(drawScam!=0){
+            Drawable icon=drawScam==1?Theme.dialogs_scamDrawable:Theme.dialogs_fakeDrawable;
+            edge=rtl?Math.min(edge,icon.getBounds().left):Math.max(edge,icon.getBounds().right);
+        }
+        if(muteVisible){
+            Drawable icon=isHiddenInCommunity?Theme.dialogs_hiddenDrawable:Theme.dialogs_muteDrawable;
+            edge=rtl?Math.min(edge,icon.getBounds().left):Math.max(edge,icon.getBounds().right);
+        }
+        if(drawDevgramStreak&&devgramStreakDrawable!=null)edge=rtl?Math.min(edge,devgramStreakDrawable.getBounds().left):Math.max(edge,devgramStreakDrawable.getBounds().right);
+        return rtl?edge-devgramClan.width():edge+dp(3);
+    }
+
     public void buildLayout() {
+        devgramClan.bind(currentAccount,currentDialogFolderId==0?org.telegram.messenger.DevGramClanDirectory.peer(user!=null?user:chat):0);
         if (isTransitionSupport) {
             return;
         }
         if (isDialogCell) {
             boolean needUpdate = updateHelper.update();
-            if (!needUpdate && currentDialogFolderId == 0 && currentDialogCommunityId == 0 && encryptedChat == null) {
+            if (!needUpdate && !devgramClanLayoutChanged && currentDialogFolderId == 0 && currentDialogCommunityId == 0 && encryptedChat == null) {
                 return;
             }
         }
 
+        devgramClanLayoutChanged=false;
         if (useForceThreeLines || SharedConfig.useThreeLinesLayout || true) {
             Theme.dialogs_namePaint[0].setTextSize(dp(17));
             Theme.dialogs_nameEncryptedPaint[0].setTextSize(dp(17));
@@ -1617,6 +1749,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 needEmoji = true;
                 updateMessageThumbs();
                 messageNameString = ChatObject.isMonoForum(chat) ? null : AndroidUtilities.escape(getMessageNameString());
+                messageNameString = addSenderAvatar(messageNameString, message);
                 if (ChatObject.isMonoForum(chat)) {
                     messageNameString = null;
                     if (messageFormatType == 1) {
@@ -1671,12 +1804,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 if (draftVoice || draftMessage != null) {
                     checkMessage = false;
                     messageNameString = getString(R.string.Draft);
-                    if (draftMessage != null && draftMessage.rich_message != null) {
-                        SpannableStringBuilder stringBuilder = SpannableStringBuilder.valueOf(messageNameString).append(": ");
-                        stringBuilder.setSpan(new ForegroundColorSpanThemable(Theme.key_chats_draft, resourcesProvider), 0, messageNameString.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                        stringBuilder.append(MessageObject.formatRichMessage(draftMessage.rich_message, false, false, 512));
-                        messageString = stringBuilder;
-                    } else if (draftMessage != null && TextUtils.isEmpty(draftMessage.message)) {
+                    if (draftMessage != null && TextUtils.isEmpty(draftMessage.message) && draftMessage.rich_message == null) {
                         if ((useForceThreeLines || SharedConfig.useThreeLinesLayout) && !hasTags()) {
                             messageString = "";
                         } else {
@@ -1685,13 +1813,15 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                             messageString = stringBuilder;
                         }
                     } else {
-                        String mess;
-                        if (draftVoice) {
+                        CharSequence mess;
+                        if (draftMessage != null && draftMessage.rich_message != null) {
+                            mess = MessageObject.formatRichMessage(draftMessage.rich_message, false, false, 150);
+                        } else if (draftVoice) {
                             mess = getString(R.string.AttachAudio);
                         } else if (draftMessage != null) {
                             mess = draftMessage.message;
                             if (mess.length() > 150) {
-                                mess = mess.substring(0, 150);
+                                mess = mess.subSequence(0, 150);
                             }
                         } else {
                             mess = "";
@@ -1864,6 +1994,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                                 user != null && user.id == UserObject.VERIFY && message != null && message.getForwardedFromId() != null
                             ) {
                                 messageNameString = AndroidUtilities.escape(triedMessageName != null ? triedMessageName : getMessageNameString());
+                                messageNameString = addSenderAvatar(messageNameString, message);
                                 if (chat != null && chat.forum && !isTopic && !useFromUserAsAvatar) {
                                     CharSequence topicName = MessagesController.getInstance(currentAccount).getTopicsController().getTopicIconName(chat, message, currentMessagePaint);
                                     if (!TextUtils.isEmpty(topicName)) {
@@ -2362,6 +2493,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
             nameWidth = getMeasuredWidth() - nameLeft - dp(messagePaddingStart + 5 + 8) - timeWidth;
             nameLeft += timeWidth;
         }
+        int clanWidth=devgramClan.width();nameWidth-=clanWidth;if(LocaleController.isRTL)nameLeft+=clanWidth;
         if (drawNameLock) {
             nameWidth -= dp(LocaleController.isRTL ? 8 : 4) + Theme.dialogs_lockDrawable.getIntrinsicWidth();
         }
@@ -2551,7 +2683,9 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 thumbImage[i].setImageCoords(thumbLeft + (thumbSize + 2) * i, avatarTop + dp(31) + (twoLinesForName ? dp(20) : 0) - (!(useForceThreeLines || SharedConfig.useThreeLinesLayout) && tags != null && !tags.isEmpty() ? dp(9) : 0), dp(18), dp(18));
             }
         } else {
-            avatarTop = dp(9);
+            // ChatListItem: 16 pt leading avatar, 60 pt diameter, 8 pt gap to the text column.
+            final int dgAvatarSize = org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist") ? 60 : 52;
+            avatarTop = org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist") ? Math.max(0, (getMeasuredHeight() - dp(60)) / 2) : dp(9);
             messageNameTop = dp(31);
             timeTop = dp(16);
             errorTop = dp(38);
@@ -2562,14 +2696,14 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
 
             if (LocaleController.isRTL) {
                 buttonLeft = typingLeft = messageLeft = messageNameLeft = dp(22);
-                avatarLeft = getMeasuredWidth() - dp(52 + avatarStart);
+                avatarLeft = getMeasuredWidth() - dp(dgAvatarSize + avatarStart);
                 thumbLeft = avatarLeft - dp(11 + (thumbsCount * (thumbSize + 2) - 2));
             } else {
                 buttonLeft = typingLeft = messageLeft = messageNameLeft = dp(messagePaddingStart + 4);
                 avatarLeft = dp(avatarStart);
                 thumbLeft = avatarLeft + dp(56 + 11);
             }
-            storyParams.originalAvatarRect.set(avatarLeft, avatarTop, avatarLeft + dp(52), avatarTop + dp(52));
+            storyParams.originalAvatarRect.set(avatarLeft, avatarTop, avatarLeft + dp(dgAvatarSize), avatarTop + dp(dgAvatarSize));
             for (int i = 0; i < thumbImage.length; ++i) {
                 thumbImage[i].setImageCoords(thumbLeft + (thumbSize + 2) * i, avatarTop + dp(30) + (twoLinesForName ? dp(20) : 0) - (!(useForceThreeLines || SharedConfig.useThreeLinesLayout) && tags != null && !tags.isEmpty() ? dp(9) : 0), dp(thumbSize), dp(thumbSize));
             }
@@ -2728,6 +2862,38 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         } else {
             drawCount = false;
             drawMention = false;
+        }
+
+        drawGramTransfer = !drawError && customDialog == null && !isFolderCell() && !isForumCell() && !isDialogFolder()
+            && (unreadCount > 0 || markUnread)
+            && message != null && !message.isOutOwner()
+            && message.messageOwner.action instanceof TLRPC.TL_messageActionGramTransfer;
+        if (drawGramTransfer) {
+            int badgesWidth = 0;
+            if (drawCount && drawCount2) {
+                badgesWidth += countWidth + dp(BADGE_GAP);
+            }
+            if (drawMention && drawCount2) {
+                badgesWidth += mentionWidth + dp(BADGE_GAP);
+            }
+            if (drawReactionMention) {
+                badgesWidth += dp(25);
+            }
+            if (drawPollVotesMention) {
+                badgesWidth += dp(25);
+            }
+            if (openBot) {
+                badgesWidth += (int) openButtonRect.width() + dp(4);
+            }
+            gramTransferLeft = LocaleController.isRTL ? dp(BADGE_MARGIN) + badgesWidth
+                : getMeasuredWidth() - dp(BADGE_MARGIN + 28) - badgesWidth;
+            messageWidth -= dp(32);
+            if (LocaleController.isRTL) {
+                messageLeft += dp(32);
+                typingLeft += dp(32);
+                buttonLeft += dp(32);
+                messageNameLeft += dp(32);
+            }
         }
 
         if (checkMessage) {
@@ -3052,6 +3218,44 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         titleOverride = s;
     }
 
+    private CharSequence addSenderAvatar(CharSequence text, MessageObject messageObject) {
+        if (!MessagesController.getGlobalMainSettings().getBoolean("senderMiniAvatars", true)
+                || messageObject == null || TextUtils.isEmpty(text)) {
+            return text;
+        }
+        long senderId = messageObject.getFromChatId();
+        if (senderId == UserConfig.getInstance(currentAccount).getClientUserId()) {
+            return text;
+        }
+        messageAvatarSpan.setDialogId(senderId);
+        SpannableStringBuilder result = new SpannableStringBuilder("A ");
+        result.setSpan(messageAvatarSpan, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int spacerStart = result.length();
+        result.append(' ');
+        // свой span, не FixedWidthSpan: по первому FixedWidthSpan ищется место превью медиа (updateThumbsPosition),
+        // и с ним превью рисовалось поверх имени отправителя
+        result.setSpan(new AvatarGapSpan(dp(1)), spacerStart, result.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        result.append(text);
+        return result;
+    }
+
+    private static final class AvatarGapSpan extends android.text.style.ReplacementSpan {
+        private final int width;
+
+        AvatarGapSpan(int width) {
+            this.width = width;
+        }
+
+        @Override
+        public int getSize(@NonNull android.graphics.Paint paint, CharSequence text, int start, int end, android.graphics.Paint.FontMetricsInt fm) {
+            return width;
+        }
+
+        @Override
+        public void draw(@NonNull Canvas canvas, CharSequence text, int start, int end, float x, int top, int y, int bottom, @NonNull android.graphics.Paint paint) {
+        }
+    }
+
     private SpannableStringBuilder formatInternal(int messageFormatType, CharSequence s1, CharSequence s2) {
         SpannableStringBuilder spannableStringBuilder = new SpannableStringBuilder();
         switch (messageFormatType) {
@@ -3150,7 +3354,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     private float devgramStretch = 0f;
     private boolean devgramGooeyActive;
     private void devgramGooeyPre(Canvas canvas, float cx, float cy) {
-        if (!MessagesController.getGlobalMainSettings().getBoolean("dg_gooey", true)) {
+        if (!org.telegram.messenger.DevGramGooeyConfig.enabled()) {
             return;
         }
         float y = getY();
@@ -3372,6 +3576,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                         clearingDialog = MessagesController.getInstance(currentAccount).isClearingDialog(dialog.id);
                         groupMessages = MessagesController.getInstance(currentAccount).dialogMessage.get(dialog.id);
                         message = groupMessages != null && groupMessages.size() > 0 ? groupMessages.get(0) : null;
+                        filterCurrentMessage();
                         lastUnreadState = message != null && message.isUnread();
                         TLRPC.Chat localChat = MessagesController.getInstance(currentAccount).getChat(-dialog.id);
                         boolean isForumCell = localChat != null && localChat.forum && !isTopic;
@@ -3624,6 +3829,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 dialogMuted = false;
                 drawUnmute = false;
                 message = findFolderTopMessage();
+                filterCurrentMessage();
                 if (message != null) {
                     dialogId = message.getDialogId();
                 } else {
@@ -3910,6 +4116,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     @SuppressLint("DrawAllocation")
     @Override
     protected void onDraw(Canvas canvas) {
+        devgramClan.clearHit();
         if (currentDialogId == 0 && customDialog == null) {
             return;
         }
@@ -3979,16 +4186,12 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                     revealBackgroundColor = Theme.getColor(Theme.key_chats_archivePinBackground, resourcesProvider);
                     swipeMessage = getString(swipeMessageStringId = R.string.PsaHide);
                     translationDrawable = Theme.dialogs_hidePsaDrawable;
-                } else if (folderId == 0) {
+                } else {
                     backgroundColor = Theme.getColor(Theme.key_chats_archiveBackground, resourcesProvider);
                     revealBackgroundColor = Theme.getColor(Theme.key_chats_archivePinBackground, resourcesProvider);
 
-                    if (ChatObject.isCommunity(chat)) {
-                        swipeMessage = getString(swipeMessageStringId = R.string.SwipeUngroupCommunity);
-                        backgroundColor = revealBackgroundColor = Theme.getColor(Theme.key_dialogSwipeRemove, resourcesProvider);
-                        translationDrawable = Theme.dialogs_swipeCommunityUngroup;
-                    } else if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_MUTE) {
-                        if (dialogMuted) {
+                    if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_MUTE) {
+                        if (isDialogCommunity() ? MessagesController.getInstance(currentAccount).isCommunityMuted(currentDialogCommunityId) : dialogMuted) {
                             swipeMessage = getString(swipeMessageStringId = R.string.SwipeUnmute);
                             translationDrawable = Theme.dialogs_swipeUnmuteDrawable;
                         } else {
@@ -4015,17 +4218,23 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                             swipeMessage = getString(swipeMessageStringId = R.string.SwipePin);
                             translationDrawable = Theme.dialogs_swipePinDrawable;
                         }
-                    } else {
+                    } else if (folderId == 0) {
                         swipeMessage = getString(swipeMessageStringId = R.string.Archive);
                         translationDrawable = Theme.dialogs_archiveDrawable;
+                    } else {
+                        backgroundColor = Theme.getColor(Theme.key_chats_archivePinBackground, resourcesProvider);
+                        revealBackgroundColor = Theme.getColor(Theme.key_chats_archiveBackground, resourcesProvider);
+                        swipeMessage = getString(swipeMessageStringId = R.string.Unarchive);
+                        translationDrawable = Theme.dialogs_unarchiveDrawable;
                     }
-                } else {
-                    backgroundColor = Theme.getColor(Theme.key_chats_archivePinBackground, resourcesProvider);
-                    revealBackgroundColor = Theme.getColor(Theme.key_chats_archiveBackground, resourcesProvider);
-                    swipeMessage = getString(swipeMessageStringId = R.string.Unarchive);
-                    translationDrawable = Theme.dialogs_unarchiveDrawable;
                 }
             }
+            // DevGram: в iOS-режиме фон свайп-действия — точные цвета из исходников
+            // Swiftgram/Telegram-iOS (itemDisclosureActions в DefaultDayPresentationTheme.swift),
+            // а не приблизительные. Обе стадии свайпа (частичная/докрученная) красим в один
+            // и тот же цвет — двухтоновой докрутки, как в Android, у iOS попросту нет.
+            backgroundColor = dgIosSwipeColor(backgroundColor);
+            revealBackgroundColor = dgIosSwipeColor(revealBackgroundColor);
 
             if (swipeCanceled && lastDrawTranslationDrawable != null) {
                 translationDrawable = lastDrawTranslationDrawable;
@@ -4048,14 +4257,14 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 canvas.drawRect(tx - dp(8), 0, getMeasuredWidth(), getMeasuredHeight(), Theme.dialogs_pinnedPaint);
                 if (currentRevealProgress == 0) {
                     if (Theme.dialogs_archiveDrawableRecolored) {
-                        Theme.dialogs_archiveDrawable.setLayerColor("Arrow.**", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
+                        Theme.dialogs_archiveDrawable.setLayerColor("Arrow", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
                         Theme.dialogs_archiveDrawableRecolored = false;
                     }
                     if (Theme.dialogs_hidePsaDrawableRecolored) {
                         Theme.dialogs_hidePsaDrawable.beginApplyLayerColors();
-                        Theme.dialogs_hidePsaDrawable.setLayerColor("Line 1.**", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
-                        Theme.dialogs_hidePsaDrawable.setLayerColor("Line 2.**", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
-                        Theme.dialogs_hidePsaDrawable.setLayerColor("Line 3.**", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
+                        Theme.dialogs_hidePsaDrawable.setLayerColor("Line 1", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
+                        Theme.dialogs_hidePsaDrawable.setLayerColor("Line 2", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
+                        Theme.dialogs_hidePsaDrawable.setLayerColor("Line 3", Theme.getNonAnimatedColor(Theme.key_chats_archiveBackground));
                         Theme.dialogs_hidePsaDrawable.commitApplyLayerColors();
                         Theme.dialogs_hidePsaDrawableRecolored = false;
                     }
@@ -4076,14 +4285,14 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 canvas.restore();
 
                 if (!Theme.dialogs_archiveDrawableRecolored) {
-                    Theme.dialogs_archiveDrawable.setLayerColor("Arrow.**", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
+                    Theme.dialogs_archiveDrawable.setLayerColor("Arrow", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
                     Theme.dialogs_archiveDrawableRecolored = true;
                 }
                 if (!Theme.dialogs_hidePsaDrawableRecolored) {
                     Theme.dialogs_hidePsaDrawable.beginApplyLayerColors();
-                    Theme.dialogs_hidePsaDrawable.setLayerColor("Line 1.**", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
-                    Theme.dialogs_hidePsaDrawable.setLayerColor("Line 2.**", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
-                    Theme.dialogs_hidePsaDrawable.setLayerColor("Line 3.**", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
+                    Theme.dialogs_hidePsaDrawable.setLayerColor("Line 1", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
+                    Theme.dialogs_hidePsaDrawable.setLayerColor("Line 2", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
+                    Theme.dialogs_hidePsaDrawable.setLayerColor("Line 3", Theme.getNonAnimatedColor(Theme.key_chats_archivePinBackground));
                     Theme.dialogs_hidePsaDrawable.commitApplyLayerColors();
                     Theme.dialogs_hidePsaDrawableRecolored = true;
                 }
@@ -4136,6 +4345,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         }
 
         float cornersRadius = dp(8) * cornerProgress;
+        if(currentDialogId>0&&currentDialogFolderId==0){if(devgramImageBadge==null)devgramImageBadge=new org.telegram.ui.Components.DevGramChatBadgeRenderer(this);devgramImageBadge.draw(canvas,currentAccount,currentDialogId);}
         if (isSelected) {
             rect.set(0, 0, getMeasuredWidth(), AndroidUtilities.lerp(getMeasuredHeight(), getCollapsedHeight(), rightFragmentOpenedProgress));
             rect.offset(0, -translateY + collapseOffset);
@@ -4256,9 +4466,14 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 } else {
                     Theme.dialogs_namePaint[paintIndex].setColor(Theme.dialogs_namePaint[paintIndex].linkColor = Theme.getColor(Theme.key_chats_name, resourcesProvider));
                 }
+                // DevGram: цвет/градиент ника поддержавшего
+                final boolean devgramNick = currentDialogFolderId == 0 && encryptedChat == null && user != null && !user.self
+                        && org.telegram.ui.Components.DevGramNickColor.apply(Theme.dialogs_namePaint[paintIndex], user.id,
+                        nameLayout.getLineCount() > 0 ? nameLayout.getLineWidth(0) : 0, devgramNickShader);
                 canvas.save();
                 canvas.translate(nameLeft + nameLayoutTranslateX, nameTop);
                 SpoilerEffect.layoutDrawMaybe(nameLayout, canvas);
+                if (devgramNick) org.telegram.ui.Components.DevGramNickColor.reset(Theme.dialogs_namePaint[paintIndex]);
                 AnimatedEmojiSpan.drawAnimatedEmojis(canvas, nameLayout, animatedEmojiStackName, -.075f, null, 0, 0, 0, 1f, getAdaptiveEmojiColorFilter(0, nameLayout.getPaint().getColor()));
                 canvas.restore();
                 if (nameLayoutEllipsizeByGradient && !nameLayoutFits) {
@@ -4669,6 +4884,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 final int sz = dp(18);
                 final int left = devgramBadgeLeft;
                 devgramBadgeEmoji.setBounds(left, (int) y, left + sz, (int) y + sz);
+                devgramBadgeEmoji.setColor(Theme.getColor(Theme.key_chats_verifiedBackground, resourcesProvider)); // адаптивные эмодзи — как статус
                 devgramBadgeEmoji.draw(canvas);
             }
 
@@ -4694,6 +4910,12 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 devgramStreakRect.set(left - dp(4), y - dp(4), left + sz + dp(4), y + sz + dp(4));
             } else {
                 devgramStreakRect.setEmpty();
+            }
+
+            if(nameLayout!=null&&nameLayout.getLineCount()>0){
+                boolean clanMuteVisible=dialogsType!=2&&(drawMuted||dialogMutedProgress>0)&&!drawVerified&&drawScam==0;
+                float clanX=devgramClanTagLeft(clanMuteVisible);
+                devgramClan.draw(canvas,clanX,nameTop+nameLayout.getLineBottom(0)/2f,Theme.dialogs_namePaint[paintIndex].getColor(),1f,timeLayout!=null&&!LocaleController.isRTL?timeLeft-dp(6):getWidth()-dp(14));
             }
 
             if (drawReorder || reorderIconProgress != 0) {
@@ -4791,10 +5013,26 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
                 canvas.restore();
             }
 
+            if (drawGramTransfer) {
+                if (gramTransferDrawable == null) {
+                    gramTransferDrawable = (LayerDrawable) ContextCompat.getDrawable(getContext(), R.drawable.dialog_gram_transfer).mutate();
+                }
+                final int color = Theme.getColor(isCounterMuted()
+                    ? Theme.key_chats_unreadCounterMuted : Theme.key_chats_unreadCounter, resourcesProvider);
+                if (gramTransferColor != color) {
+                    gramTransferDrawable.getDrawable(0).setColorFilter(new PorterDuffColorFilter(gramTransferColor = color, PorterDuff.Mode.SRC_IN));
+                }
+                final int top = countTop + (dp(BADGE_SIZE) - dp(28)) / 2;
+                gramTransferDrawable.setBounds(gramTransferLeft, top, gramTransferLeft + dp(28), top + dp(28));
+                gramTransferDrawable.setAlpha((int) ((1.0f - reorderIconProgress) * 255));
+                gramTransferDrawable.draw(canvas);
+            }
+
             if (thumbsCount > 0 && updateHelper.typingProgres != 1f
                 && !MessagesController
                     .getGlobalMainSettings()
                     .getBoolean("disableThumbsInDialogList", false)) {
+
                 float alpha = 1f;
                 if (updateHelper.typingProgres > 0) {
                     alpha = (1f - updateHelper.typingProgres);
@@ -5839,6 +6077,32 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         return captionMessage;
     }
 
+    /** Replace filtered chat-list content with an empty local placeholder. */
+    private void filterCurrentMessage() {
+        if (message == null || message == devGramFilteredDummyMessages[currentAccount]) return;
+        MessageObject.GroupedMessages grouped = null;
+        if (groupMessages != null && groupMessages.size() > 1) {
+            grouped = new MessageObject.GroupedMessages();
+            grouped.messages = groupMessages;
+            grouped.groupId = message.getGroupId();
+        }
+        MessageObject captionMessage = getCaptionMessage();
+        if (!DevGramFilterController.isFiltered(currentAccount, message, grouped)
+                && (captionMessage == null || captionMessage == message
+                || !DevGramFilterController.isFiltered(currentAccount, captionMessage, grouped))) {
+            return;
+        }
+        MessageObject dummy = devGramFilteredDummyMessages[currentAccount];
+        if (dummy == null) {
+            TLRPC.TL_message owner = new TLRPC.TL_message();
+            owner.id = Integer.MAX_VALUE;
+            dummy = new MessageObject(currentAccount, owner, false, false);
+            devGramFilteredDummyMessages[currentAccount] = dummy;
+        }
+        message = dummy;
+        groupMessages = null;
+    }
+
     public void updateMessageThumbs() {
         if (message == null) {
             return;
@@ -6289,6 +6553,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if(devgramClan.touch(event))return true;
         // DevGram: клик по огоньку-стрику -> показываем сообщение (как в профиле)
         if (drawDevgramStreak && !devgramStreakRect.isEmpty()) {
             final int action = event.getAction();

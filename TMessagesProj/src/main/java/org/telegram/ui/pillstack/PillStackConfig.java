@@ -15,6 +15,7 @@ import org.telegram.ui.pillstack.pills.GramPill;
 import org.telegram.ui.pillstack.pills.ProxyPill;
 import org.telegram.ui.pillstack.pills.UsdPill;
 import org.telegram.ui.pillstack.pills.WeatherPill;
+import org.telegram.ui.pillstack.pills.LastSeenPill;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -38,6 +39,7 @@ public final class PillStackConfig {
     public static final int USD = 4;
     public static final int CACHE = 5;
     public static final int PROXY = 6;
+    public static final int LAST_SEEN = 100;
 
     public interface PillCreator {
         BasePill create(Context context, Theme.ResourcesProvider resourcesProvider);
@@ -84,6 +86,8 @@ public final class PillStackConfig {
         register(new PillInfo(USD, "USD", R_usd, IconBackgroundColors.GREEN_DEEP.top, IconBackgroundColors.GREEN_DEEP.bottom, UsdPill::new));
         register(new PillInfo(CACHE, "Использование памяти", R_cache, IconBackgroundColors.BLUE_DEEP.top, IconBackgroundColors.BLUE_DEEP.bottom, CachePill::new));
         register(new PillInfo(PROXY, "Прокси", R_proxy, IconBackgroundColors.GREEN.top, IconBackgroundColors.GREEN.bottom, ProxyPill::new));
+        register(new PillInfo(LAST_SEEN, "Последний онлайн", org.telegram.messenger.R.drawable.msg_recent,
+                IconBackgroundColors.BLUE_ALT.top, IconBackgroundColors.BLUE_ALT.bottom, LastSeenPill::new));
         endTransaction();
     }
 
@@ -91,6 +95,22 @@ public final class PillStackConfig {
 
     public static SharedPreferences prefs() {
         return ApplicationLoader.applicationContext.getSharedPreferences("pillstackconfig", Context.MODE_PRIVATE);
+    }
+
+    private static final String WEATHER_LOCATION_PROMPT_ATTEMPTED = "weatherLocationPromptAttempted";
+
+    public static boolean wasWeatherLocationPromptAttempted() {
+        return prefs().getBoolean(WEATHER_LOCATION_PROMPT_ATTEMPTED, false);
+    }
+
+    public static void markWeatherLocationPromptAttempted() {
+        // Commit before opening the Android permission dialog: the process may be killed
+        // before its result callback arrives, and startup must not ask again in that case.
+        prefs().edit().putBoolean(WEATHER_LOCATION_PROMPT_ATTEMPTED, true).commit();
+    }
+
+    public static void resetWeatherLocationPromptAttempted() {
+        prefs().edit().remove(WEATHER_LOCATION_PROMPT_ATTEMPTED).apply();
     }
 
     // ===== реестр =====
@@ -150,9 +170,20 @@ public final class PillStackConfig {
     public static List<Integer> getActivePills() { synchronized (sync) { load(); return activePills; } }
     public static List<Integer> getHiddenPills() { synchronized (sync) { load(); return hiddenPills; } }
 
-    // Дружелюбный дефолт DevGram (у exteraGram — пусто): Погода + USD + GRAM, как на скринах.
+    // Дефолт DevGram: USD + GRAM. Погоду не включаем сами — ей нужна геолокация, пусть включают осознанно.
     public static ArrayList<Integer> getDefaultActivePills() {
-        return new ArrayList<>(Arrays.asList(WEATHER, USD, GRAM));
+        return new ArrayList<>(Arrays.asList(USD, GRAM));
+    }
+
+    /** Убрать пилюлю из активных в скрытые (например, погоду после отказа в геолокации). */
+    public static void deactivate(int id) {
+        synchronized (sync) {
+            load();
+            if (!activePills.remove((Integer) id)) return;
+            if (!hiddenPills.contains(id)) hiddenPills.add(id);
+            savePillsLayoutInternal(prefs());
+        }
+        AndroidUtilities.runOnUIThread(() -> NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.pillStackLayoutChanged));
     }
 
     private static void load() {

@@ -27,7 +27,6 @@ import android.text.TextUtils;
 import android.util.LongSparseArray;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -55,6 +54,7 @@ import org.telegram.messenger.R;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
+import org.telegram.messenger.forkgram.ForkDialogs;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
@@ -181,7 +181,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
     private boolean highlightUnifiedPush;
 
     public NotificationsSettingsActivity highlightUnifiedPush() {
-        highlightUnifiedPush = true;
+        this.highlightUnifiedPush = true;
         return this;
     }
 
@@ -859,7 +859,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
                 List<String> distributors = UnifiedPush.getDistributors(ApplicationLoader.applicationContext);
                 CharSequence[] items = distributors.toArray(new CharSequence[distributors.size()]);
 
-                String distributor = UnifiedPush.getAckDistributor(ApplicationLoader.applicationContext);
+                String distributor = UnifiedPush.getSavedDistributor(ApplicationLoader.applicationContext);
 
                 for (int i = 0; i < items.length; ++i) {
                     final int index = i;
@@ -871,10 +871,8 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
                     linearLayout.addView(cell);
                     cell.setOnClickListener(v -> {
                         UnifiedPush.saveDistributor(ApplicationLoader.applicationContext, items[index].toString());
-                        UnifiedPush.register(ApplicationLoader.applicationContext,
-                                "default",
-                                "Telegram Simple Push",
-                                null);
+                        ApplicationLoader.getPushProvider().onRequestPushToken();
+                        ApplicationLoader.startPushService();
                         updateUnifiedPushDistributor = true;
                         adapter.notifyItemChanged(position);
                         dialogRef.get().dismiss();
@@ -889,29 +887,23 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
                 dialogRef.set(dialog);
                 showDialog(dialog);
             } else if (position == unifiedPushGatewayRow) {
-                final EditText input = new EditText(getParentActivity());
-                input.setText(SharedConfig.unifiedPushGateway);
-                input.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText));
-                input.setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText));
-                Dialog dialog = new AlertDialog.Builder(getParentActivity())
-                        .setTitle(LocaleController.getString("UnifiedPushGateway", R.string.UnifiedPushGateway))
-                        .setMessage(LocaleController.getString("UnifiedPushGatewayInfo", R.string.UnifiedPushGatewayInfo))
-                        .setView(input)
-                        .setPositiveButton(LocaleController.getString("OK", R.string.OK), (di, w) -> {
-                            String value = String.valueOf(input.getText());
+                ForkDialogs.createFieldAlert(
+                        getParentActivity(),
+                        LocaleController.getString(R.string.UnifiedPushGateway),
+                        SharedConfig.unifiedPushGateway,
+                        (result) -> {
+                            String value = result;
                             if (!value.isEmpty() && !value.endsWith("/")) {
                                 value += "/";
                             }
                             SharedConfig.setUnifiedPushGateway(value);
-                            UnifiedPush.register(ApplicationLoader.applicationContext,
-                                    "default",
-                                    "Telegram Simple Push",
-                                    null);
+                            ApplicationLoader.getPushProvider().onRequestPushToken();
+                            ApplicationLoader.startPushService();
                             updateUnifiedPushGateway = true;
                             adapter.notifyItemChanged(position);
-                        }).setNegativeButton(LocaleController.getString("Cancel", R.string.Cancel), null)
-                        .create();
-                showDialog(dialog);
+                            return null;
+                        },
+                        LocaleController.getString(R.string.UnifiedPushGatewayInfo));
             }
             if (view instanceof TextCheckCell) {
                 ((TextCheckCell) view).setChecked(!enabled);
@@ -1183,7 +1175,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
                     if (position == resetNotificationsRow) {
                         settingsCell.setTextAndValue(getString("ResetAllNotifications", R.string.ResetAllNotifications), getString("UndoAllCustom", R.string.UndoAllCustom), false);
                     } else if (position == unifiedPushDistributorRow) {
-                        String value = UnifiedPush.getAckDistributor(ApplicationLoader.applicationContext);
+                        String value = UnifiedPush.getSavedDistributor(ApplicationLoader.applicationContext);
                         settingsCell.setTextAndValue(LocaleController.getString("UnifiedPushDistributor", R.string.UnifiedPushDistributor), value, false);
                         updateUnifiedPushDistributor = false;
                     } else if (position == unifiedPushGatewayRow) {
@@ -1416,7 +1408,7 @@ public class NotificationsSettingsActivity extends BaseFragment implements Notif
 
     @Override
     public boolean isSupportEdgeToEdge() {
-        return true;
+        return false;
     }
     @Override
     public void onInsets(int left, int top, int right, int bottom) {

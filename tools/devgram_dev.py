@@ -10,6 +10,7 @@ import argparse
 import os
 import subprocess
 import sys
+import uuid
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -22,14 +23,30 @@ def adb_forward(port):
     subprocess.run(["adb", "forward", "tcp:%d" % port, "tcp:%d" % port], check=True)
 
 
-def request(path, token, data=None):
+def request(path, token, data=None, content_type=None):
     headers = {"X-DevGram-Token": token}
     if data is not None:
-        headers["Content-Type"] = "application/octet-stream"
+        headers["Content-Type"] = content_type or "application/octet-stream"
     req = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), data=data, headers=headers,
                                  method="POST" if data is not None else "GET")
     with urllib.request.urlopen(req, timeout=20) as response:
         return response.read().decode("utf-8", "replace")
+
+
+def upload(path, token):
+    """Send the archive as multipart so NanoHTTPD keeps it as binary data."""
+    boundary = "----DevGram" + uuid.uuid4().hex
+    filename = os.path.basename(path).replace('"', "_")
+    with open(path, "rb") as archive:
+        payload = (
+            ("--%s\r\n" % boundary).encode("ascii")
+            # postData keeps uploads compatible with DevGram builds before this fix.
+            + ("Content-Disposition: form-data; name=\"postData\"; filename=\"%s\"\r\n" % filename).encode("utf-8")
+            + b"Content-Type: application/octet-stream\r\n\r\n"
+            + archive.read()
+            + ("\r\n--%s--\r\n" % boundary).encode("ascii")
+        )
+    return request("/upload", token, payload, "multipart/form-data; boundary=" + boundary)
 
 
 def main():
@@ -70,9 +87,13 @@ def main():
         else:
             if not args.archive.endswith(".dgplugin"):
                 parser.error("archive must have the .dgplugin extension")
-            with open(args.archive, "rb") as archive:
-                print(request("/upload", args.token, archive.read()))
-    except (OSError, subprocess.CalledProcessError, urllib.error.URLError, urllib.error.HTTPError) as error:
+            print(upload(args.archive, args.token))
+    except urllib.error.HTTPError as error:
+        details = error.read().decode("utf-8", "replace").strip()
+        print("DevGram upload failed: HTTP %s%s" %
+              (error.code, ": " + details if details else ""), file=sys.stderr)
+        return 1
+    except (OSError, subprocess.CalledProcessError, urllib.error.URLError) as error:
         print("DevGram upload failed: %s" % error, file=sys.stderr)
         return 1
     return 0

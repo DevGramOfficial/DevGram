@@ -19,10 +19,24 @@ class VoskOfflineTranscriber : OfflineTranscriber {
         audioFilePath: String,
         languageHint: String?,
         onProgress: Consumer<String>,
+        // DevGram: сегменты с таймкодами нужны для субтитров к видео; наш распознаватель
+        // отдаёт только текст без времени, поэтому сегменты не шлём
+        onSegment: Consumer<SubtitleSegment>,
         onFinal: BiConsumer<String?, Exception?>
     ): TranscriptionCancellable {
         val cancelled = AtomicBoolean(false)
         val language = DevGramConfig.getRecognitionLanguage()
+        val transcript = StringBuilder()
+
+        fun appendSegment(segment: String?): String {
+            val clean = segment?.trim()?.replace(Regex("\\s+"), " ").orEmpty()
+            if (clean.isNotEmpty()) {
+                if (transcript.isNotEmpty()) transcript.append(' ')
+                transcript.append(clean)
+            }
+            return transcript.toString()
+        }
+
         Thread({
             try {
                 DevGramVoiceRecognizer.getInstance().recognize(
@@ -30,13 +44,16 @@ class VoskOfflineTranscriber : OfflineTranscriber {
                     object : DevGramVoiceRecognizer.RecognitionCallback {
                         override fun onChunk(text: String?) {
                             if (!cancelled.get() && !text.isNullOrEmpty()) {
-                                onProgress.accept(text)
+                                // onResult содержит очередную завершённую фразу, а не всю
+                                // расшифровку. UI должен получать накопленный текст.
+                                onProgress.accept(appendSegment(text))
                             }
                         }
 
                         override fun onCompleted(text: String?) {
                             if (!cancelled.get()) {
-                                finish(text ?: "", cancelled, onFinal)
+                                // onFinalResult — только оставшийся хвост после всех onResult.
+                                finish(appendSegment(text), cancelled, onFinal)
                             }
                         }
 
@@ -79,9 +96,11 @@ class VoskOfflineTranscriber : OfflineTranscriber {
             && DevGramAiClient.isConfigured()
         ) {
             val prompt =
-                "Ты редактор расшифровок голосовых сообщений. Исправь ошибки распознавания речи, " +
-                "расставь пунктуацию, раздели на предложения, сохрани исходный смысл и язык. " +
-                "Не добавляй ничего от себя. Верни только исправленный текст:\n\n$text"
+                "Ты опытный редактор расшифровок голосовых сообщений. Исправь орфографию, " +
+                "грамматику и пунктуацию, разбей текст на логичные предложения и по контексту " +
+                "восстанови ошибочно распознанные слова. Сохрани исходный смысл, язык, стиль, " +
+                "эмоции и ненормативную лексику без цензуры. Ничего не добавляй от себя. " +
+                "Неоднозначные места пометь как [неразборчиво]. Верни только исправленный текст:\n\n$text"
             DevGramAiClient.generate(prompt) { result, error ->
                 if (cancelled.get()) return@generate
                 if (error == null && !result.isNullOrBlank()) {

@@ -1,5 +1,7 @@
 package org.telegram.tgnet;
 
+import androidx.annotation.Nullable;
+
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
@@ -14,8 +16,9 @@ import android.util.Base64;
 
 import androidx.annotation.Keep;
 
-import com.google.android.exoplayer2.util.Log;
-import com.google.android.exoplayer2.upstream.DefaultBandwidthMeter;
+import androidx.annotation.OptIn;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,6 +27,8 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BaseController;
 import org.telegram.messenger.DevGramConfig;
+import org.telegram.messenger.DevGramGhostSettings;
+import org.telegram.messenger.DevGramRequestUtils;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.messenger.BuildVars;
 import org.telegram.messenger.CaptchaController;
@@ -41,6 +46,9 @@ import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.StatsController;
 import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
+import org.telegram.utils.proxy.WebProxyConnectionTester;
+import org.telegram.utils.proxy.WebProxyTransport;
+import org.telegram.utils.proxy.ProxySettings;
 import org.telegram.ui.Components.VideoPlayer;
 import org.telegram.ui.LoginActivity;
 
@@ -72,7 +80,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.net.ssl.SSLException;
-
 public class ConnectionsManager extends BaseController {
 
     public final static int ConnectionTypeGeneric = 1;
@@ -80,6 +87,10 @@ public class ConnectionsManager extends BaseController {
     public final static int ConnectionTypeUpload = 4;
     public final static int ConnectionTypePush = 8;
     public final static int ConnectionTypeDownload2 = ConnectionTypeDownload | (1 << 16);
+    // Keep in sync with DOWNLOAD_CONNECTIONS_COUNT in tgnet/Defines.h.
+    public final static int DownloadConnectionsCount = 8;
+    // Keep in sync with UPLOAD_CONNECTIONS_COUNT in tgnet/Defines.h.
+    public final static int UploadConnectionsCountPremium = 8;
 
     public final static int FileTypePhoto = 0x01000000;
     public final static int FileTypeVideo = 0x02000000;
@@ -97,6 +108,8 @@ public class ConnectionsManager extends BaseController {
     public final static int RequestFlagDoNotWaitFloodWait = 1024;
     public final static int RequestFlagListenAfterCancel = 2048;
     public final static int RequestFlagFailOnServerErrorsExceptFloodWait = 65536;
+    public final static int RequestFlagSmallDownload = 131072;
+    public final static int RequestFlagDownloadByteBudget = 262144;
 
     public final static int ConnectionStateConnecting = 1;
     public final static int ConnectionStateWaitingForNetwork = 2;
@@ -373,51 +386,99 @@ public class ConnectionsManager extends BaseController {
 
     public int sendRequestSync(final TLObject object, final RequestDelegate onComplete, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
         final int requestToken = lastRequestToken.getAndIncrement();
+        if (org.telegram.messenger.DevGramSensitiveRequests.needsConfirmation(object)) {
+            org.telegram.messenger.DevGramSensitiveRequests.confirm(currentAccount, object, allowed -> Utilities.stageQueue.postRunnable(() -> {
+                if (allowed) {
+                    sendRequestInternal(object, onComplete, null, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
+                } else {
+                    declineRequest(onComplete, null);
+                }
+            }));
+            return requestToken;
+        }
         sendRequestInternal(object, onComplete, null, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
         return requestToken;
     }
 
-    public int sendRequest(final TLObject object, final RequestDelegate onComplete, final RequestDelegateTimestamp onCompleteTimestamp, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
+    public int sendRequest(final TLObject object, RequestDelegate onCompleteParam, final RequestDelegateTimestamp onCompleteTimestamp, final QuickAckDelegate onQuickAck, final WriteToSocketDelegate onWriteToSocket, final int flags, final int datacenterId, final int connectionType, final boolean immediate) {
         final int requestToken = lastRequestToken.getAndIncrement();
+        final RequestDelegate onComplete;
+        if (object instanceof TLRPC.TL_payments_getPaymentForm && onCompleteParam != null) {
+            // сумма формы нужна окну подтверждения, если оплату потом запустит плагин
+            onComplete = (response, error) -> {
+                org.telegram.messenger.DevGramSensitiveRequests.rememberPaymentForm(currentAccount, response);
+                onCompleteParam.run(response, error);
+            };
+        } else {
+            onComplete = onCompleteParam;
+        }
+        if (org.telegram.messenger.DevGramSensitiveRequests.needsConfirmation(object)) {
+            org.telegram.messenger.DevGramSensitiveRequests.confirm(currentAccount, object, allowed -> Utilities.stageQueue.postRunnable(() -> {
+                if (allowed) {
+                    sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
+                } else {
+                    declineRequest(onComplete, onCompleteTimestamp);
+                }
+            }));
+            return requestToken;
+        }
         Utilities.stageQueue.postRunnable(() -> {
             sendRequestInternal(object, onComplete, onCompleteTimestamp, onQuickAck, onWriteToSocket, flags, datacenterId, connectionType, immediate, requestToken);
         });
         return requestToken;
     }
 
+    /** Пользователь отклонил опасный запрос плагина — отвечаем ошибкой, как сервер. */
+    private static void declineRequest(RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp) {
+        TLRPC.TL_error error = new TLRPC.TL_error();
+        error.code = 403;
+        error.text = "REQUEST_DECLINED_BY_USER";
+        if (onComplete != null) {
+            onComplete.run(null, error);
+        } else if (onCompleteTimestamp != null) {
+            onCompleteTimestamp.run(null, error, 0);
+        }
+    }
+
     private void sendRequestInternal(TLObject object, RequestDelegate onComplete, RequestDelegateTimestamp onCompleteTimestamp, QuickAckDelegate onQuickAck, WriteToSocketDelegate onWriteToSocket, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken) {
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("send request " + object + " with token = " + requestToken);
         }
+        RequestDelegate effectiveOnComplete = onComplete;
 
         // --- DevGram: перехват «режима призрака» (логика портирована из AyuGram, GPL) ---
         {
-            // не отправлять «печатает…» / «загружает…»
-            if (!DevGramConfig.sendUploadTyping &&
+            DevGramGhostSettings.Settings ghost = DevGramGhostSettings.get(currentAccount);
+            long requestDialogId = DevGramRequestUtils.getDialogId(object);
+
+            // не отправлять «печатает…» / «загружает…», учитывая исключение чата
+            if (!DevGramGhostSettings.shouldSendTyping(currentAccount, requestDialogId) &&
                     (object instanceof TLRPC.TL_messages_setTyping || object instanceof TLRPC.TL_messages_setEncryptedTyping)) {
                 return;
             }
 
             // не показывать «в сети» — принудительно ставим offline
-            if (!DevGramConfig.sendOnlinePackets && object instanceof TL_account.updateStatus) {
+            if (!ghost.sendOnline && object instanceof TL_account.updateStatus) {
                 ((TL_account.updateStatus) object).offline = true;
             }
 
             // не отправлять статусы прочтения — подделываем успешный ответ, ничего не шлём
-            if (!DevGramConfig.sendReadPackets && (
-                    object instanceof TLRPC.TL_messages_readHistory ||
-                    object instanceof TLRPC.TL_messages_readEncryptedHistory ||
-                    object instanceof TLRPC.TL_messages_readDiscussion ||
-                    object instanceof TLRPC.TL_messages_readMessageContents ||
-                    object instanceof TLRPC.TL_channels_readHistory ||
-                    object instanceof TLRPC.TL_channels_readMessageContents)) {
+            if (!DevGramGhostSettings.shouldSendRead(currentAccount, requestDialogId)
+                    && DevGramRequestUtils.isReadMessage(object)) {
                 if (!DevGramConfig.getAllowReadPacket()) {
-                    TLRPC.TL_messages_affectedMessages fakeRes = new TLRPC.TL_messages_affectedMessages();
-                    fakeRes.pts = -1;
-                    fakeRes.pts_count = 0;
+                    TLObject fakeRes;
+                    if (object instanceof TLRPC.TL_messages_readHistory
+                            || object instanceof TLRPC.TL_messages_readMessageContents) {
+                        TLRPC.TL_messages_affectedMessages affected = new TLRPC.TL_messages_affectedMessages();
+                        affected.pts = -1;
+                        affected.pts_count = 0;
+                        fakeRes = affected;
+                    } else {
+                        fakeRes = new TLRPC.TL_boolTrue();
+                    }
                     try {
-                        if (onComplete != null) {
-                            onComplete.run(fakeRes, null);
+                        if (effectiveOnComplete != null) {
+                            effectiveOnComplete.run(fakeRes, null);
                         }
                     } catch (Exception e) {
                         FileLog.e(e);
@@ -425,8 +486,56 @@ public class ConnectionsManager extends BaseController {
                     return;
                 }
             }
+
+            // Просмотры историй — отдельный пакет и отдельная настройка, как в AyuGram.
+            if (!ghost.sendReadStories && DevGramRequestUtils.isReadStory(object)) {
+                try {
+                    if (effectiveOnComplete != null) effectiveOnComplete.run(null, null);
+                } catch (Throwable e) {
+                    FileLog.e(e);
+                }
+                return;
+            }
+
+            // После отправки сообщения/реакции разрешаем ровно один отложенный пакет
+            // прочтения и отмечаем текущий диалог после успешного ответа сервера.
+            if (!ghost.sendReadMessages && ghost.markReadAfterAction
+                    && DevGramRequestUtils.isOutgoingAction(object)) {
+                final RequestDelegate originalComplete = effectiveOnComplete;
+                final long dialogId = requestDialogId;
+                final int actionMessageId = DevGramRequestUtils.getMessageId(object);
+                effectiveOnComplete = (response, error) -> {
+                    if (originalComplete != null) originalComplete.run(response, error);
+                    if (error == null && dialogId != 0) {
+                        if (actionMessageId != 0) {
+                            DevGramConfig.setAllowReadPacket(true, 1);
+                            getMessagesController().markDialogAsRead(dialogId, actionMessageId, actionMessageId,
+                                    0, false, 0, 0, true, 0);
+                        } else {
+                            getMessagesStorage().getDialogMaxMessageId(dialogId, maxId -> {
+                                if (maxId == 0) return;
+                                DevGramConfig.setAllowReadPacket(true, 1);
+                                getMessagesController().markDialogAsRead(dialogId, maxId, maxId,
+                                        0, false, 0, 0, true, 0);
+                            });
+                        }
+                    }
+                };
+            }
+
+            // После сетевой активности сразу возвращаем серверный статус в offline.
+            if (ghost.sendOfflineAfterOnline && DevGramRequestUtils.isOutgoingAction(object)) {
+                final RequestDelegate originalComplete = effectiveOnComplete;
+                effectiveOnComplete = (response, error) -> {
+                    if (originalComplete != null) originalComplete.run(response, error);
+                    TL_account.updateStatus offline = new TL_account.updateStatus();
+                    offline.offline = true;
+                    sendRequest(offline, null);
+                };
+            }
         }
         // --- DevGram end ---
+        final RequestDelegate finalOnComplete = effectiveOnComplete;
 
         try {
             NativeByteBuffer buffer = new NativeByteBuffer(object.getObjectSize());
@@ -490,8 +599,17 @@ public class ConnectionsManager extends BaseController {
                     final TLObject finalResponse = resp;
                     final TLRPC.TL_error finalError = error;
                     Utilities.stageQueue.postRunnable(() -> {
-                        if (onComplete != null) {
-                            onComplete.run(finalResponse, finalError);
+                        if (finalOnComplete != null) {
+                            if (isPythonDelegate(finalOnComplete)) {
+                                // делегат, написанный плагином на Python: его ошибка не должна ронять приложение
+                                try {
+                                    finalOnComplete.run(finalResponse, finalError);
+                                } catch (Throwable e) {
+                                    FileLog.e(e);
+                                }
+                            } else {
+                                finalOnComplete.run(finalResponse, finalError);
+                            }
                         } else if (onCompleteTimestamp != null) {
                             onCompleteTimestamp.run(finalResponse, finalError, timestamp);
                         } else if (finalResponse instanceof TLRPC.Updates) {
@@ -506,7 +624,18 @@ public class ConnectionsManager extends BaseController {
                     FileLog.e(e);
                 }
             }, onQuickAck, onWriteToSocket);
-            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken);
+            int downloadSize = 0;
+            // Only FileLoadOperation opts in. Live call segments retain their existing scheduling.
+            if ((flags & RequestFlagDownloadByteBudget) != 0 && (connectionType & 0xffff) == ConnectionTypeDownload) {
+                if (object instanceof TLRPC.TL_upload_getFile) {
+                    downloadSize = ((TLRPC.TL_upload_getFile) object).limit;
+                } else if (object instanceof TLRPC.TL_upload_getWebFile) {
+                    downloadSize = ((TLRPC.TL_upload_getWebFile) object).limit;
+                } else if (object instanceof TLRPC.TL_upload_getCdnFile) {
+                    downloadSize = ((TLRPC.TL_upload_getCdnFile) object).limit;
+                }
+            }
+            native_sendRequest(currentAccount, buffer.address, flags, datacenterId, connectionType, immediate, requestToken, downloadSize);
         } catch (Exception e) {
             FileLog.e(e);
         }
@@ -664,18 +793,20 @@ public class ConnectionsManager extends BaseController {
     }
 
     public void init(int version, int layer, int apiId, String deviceModel, String systemVersion, String appVersion, String langCode, String systemLangCode, String configPath, String logPath, String regId, String cFingerprint, int timezoneOffset, long userId, boolean userPremium, boolean enablePushConnection) {
-        SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
-        String proxyAddress = preferences.getString("proxy_ip", "");
-        String proxyUsername = preferences.getString("proxy_user", "");
-        String proxyPassword = preferences.getString("proxy_pass", "");
-        String proxySecret = preferences.getString("proxy_secret", "");
-        int proxyPort = preferences.getInt("proxy_port", 1080);
-
-        if (preferences.getBoolean("proxy_enabled", false) && !TextUtils.isEmpty(proxyAddress)) {
-            native_setProxySettings(currentAccount, proxyAddress, proxyPort, proxyUsername, proxyPassword, proxySecret);
-        } else if (preferences.getBoolean("devgram_proxy_on", false)) {
+        final SharedPreferences preferences = ApplicationLoader.applicationContext.getSharedPreferences("mainconfig", Activity.MODE_PRIVATE);
+        final ProxySettings proxySettings = ProxySettings.fromSharedPreferences(preferences);
+        final boolean disableProxyForNetwork = org.telegram.messenger.DevGramProxyNetwork.shouldDisable();
+        if (!disableProxyForNetwork && preferences.getBoolean("proxy_enabled", false) && proxySettings.isValid()) {
+            if (proxySettings.getType() == ProxySettings.Type.WEB) {
+                int localPort = WebProxyTransport.start(proxySettings.getAddress(), proxySettings.getSecret());
+                native_setProxySettings(currentAccount, "127.0.0.1", localPort != 0 ? localPort : 9, "", "",
+                        proxySettings.getSecret());
+            } else {
+                native_setProxySettings(currentAccount, proxySettings.getAddress(), proxySettings.getPort(),
+                        proxySettings.getUser(), proxySettings.getPassword(), proxySettings.getSecret());
+            }
+        } else if (!disableProxyForNetwork && preferences.getBoolean("devgram_proxy_on", false)) {
             // DevGram: скрытый прокси (не виден в стандартном меню) — поднимаем на старте.
-            // Сначала стартуем локальный WS-прокси (127.0.0.1:1443), затем цепляем соединение к нему.
             org.telegram.messenger.DevGramProxy.ensureLocalStarted();
             native_setProxySettings(currentAccount, org.telegram.messenger.DevGramProxy.ADDRESS, org.telegram.messenger.DevGramProxy.PORT, "", "", org.telegram.messenger.DevGramProxy.SECRET);
         }
@@ -786,23 +917,20 @@ public class ConnectionsManager extends BaseController {
         return lastPauseTime;
     }
 
-    public long checkProxy(String address, int port, String username, String password, String secret, RequestTimeDelegate requestTimeDelegate) {
-        if (TextUtils.isEmpty(address)) {
+    public long checkProxy(ProxySettings settings, RequestTimeDelegate requestTimeDelegate) {
+        if (settings == null || !settings.isValid()) {
             return 0;
         }
-        if (address == null) {
-            address = "";
+        if (settings.getType() == ProxySettings.Type.WEB) {
+            WebProxyConnectionTester.getInstance().checkProxy(settings, requestTimeDelegate, this::checkWebProxyInternal);
+            return 0;
         }
-        if (username == null) {
-            username = "";
-        }
-        if (password == null) {
-            password = "";
-        }
-        if (secret == null) {
-            secret = "";
-        }
-        return native_checkProxy(currentAccount, address, port, username, password, secret, requestTimeDelegate);
+
+        return native_checkProxy(currentAccount, settings.getAddress(), settings.getPort(), settings.getUser(), settings.getPassword(), settings.getSecret(), requestTimeDelegate);
+    }
+
+    private void checkWebProxyInternal(ProxySettings settings, int port, RequestTimeDelegate requestTimeDelegate) {
+        native_checkProxy(currentAccount, "127.0.0.1", port, "", "", settings.getSecret(), requestTimeDelegate);
     }
 
     public void setAppPaused(final boolean value, final boolean byScreenState) {
@@ -843,15 +971,27 @@ public class ConnectionsManager extends BaseController {
         }
     }
 
+    @Keep
+    private static boolean isPythonDelegate(Object delegate) {
+        if (!java.lang.reflect.Proxy.isProxyClass(delegate.getClass())) {
+            return false;
+        }
+        try {
+            return java.lang.reflect.Proxy.getInvocationHandler(delegate).getClass().getName().startsWith("com.chaquo.python.");
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
     public static void onUnparsedMessageReceived(long address, final int currentAccount, long messageId) {
         try {
             NativeByteBuffer buff = NativeByteBuffer.wrap(address);
             buff.setDataSourceType(TLDataSourceType.NETWORK);
             buff.reused = true;
             int constructor = buff.readInt32(true);
-            final TLObject message = TLClassStore.Instance().TLdeserialize(buff, constructor, true);
+            final TLRPC.Updates message = TLRPC.Updates.TLdeserialize(buff, constructor, true);
             FileLog.dumpUnparsedMessage(message, messageId, currentAccount);
-            if (message instanceof TLRPC.Updates) {
+            if (message != null) {
                 if (BuildVars.LOGS_ENABLED) {
                     FileLog.d("java received " + message);
                 }
@@ -935,21 +1075,13 @@ public class ConnectionsManager extends BaseController {
                     task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
                     FileLog.d("9. currentTask = mozilla");
                     currentTask = task;
-                } else if (second == 1) {
+                } else {
                     if (BuildVars.LOGS_ENABLED) {
                         FileLog.d("start google txt task");
                     }
                     GoogleDnsLoadTask task = new GoogleDnsLoadTask(currentAccount);
                     task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
                     FileLog.d("11. currentTask = dnstxt");
-                    currentTask = task;
-                } else {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("start firebase task");
-                    }
-                    FirebaseTask task = new FirebaseTask(currentAccount);
-                    task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
-                    FileLog.d("12. currentTask = firebase");
                     currentTask = task;
                 }
             });
@@ -961,6 +1093,9 @@ public class ConnectionsManager extends BaseController {
     }
 
     public static void getHostByName(String hostName, long address) {
+        if (resolveWebSocketHostAsync(hostName, address)) {
+            return;
+        }
         AndroidUtilities.runOnUIThread(() -> {
             ResolvedDomain resolvedDomain = dnsCache.get(hostName);
             if (resolvedDomain != null && SystemClock.elapsedRealtime() - resolvedDomain.ttl < 5 * 60 * 1000) {
@@ -1008,25 +1143,44 @@ public class ConnectionsManager extends BaseController {
         KeepAliveJob.startJob();
     }
 
-    public static void setProxySettings(boolean enabled, String address, int port, String username, String password, String secret) {
-        if (address == null) {
-            address = "";
+    public static void setProxySettings(boolean enabled, ProxySettings settings) {
+        if (!enabled) {
+            org.telegram.messenger.DevGramProxyNetwork.onManualDisable();
+        } else if (org.telegram.messenger.DevGramProxyNetwork.shouldDisable()) {
+            org.telegram.messenger.DevGramProxyNetwork.requestCheck();
+            enabled = false;
         }
-        if (username == null) {
-            username = "";
-        }
-        if (password == null) {
-            password = "";
-        }
-        if (secret == null) {
-            secret = "";
+        String address = "";
+        int port = 0;
+        String username = "";
+        String password = "";
+        String secret = "";
+
+        if (enabled && settings != null && settings.isValid()) {
+            address = settings.getAddress();
+            port = settings.getPort();
+            username = settings.getUser();
+            password = settings.getPassword();
+            secret = settings.getSecret();
+
+            if (settings.getType() == ProxySettings.Type.WEB) {
+                int localPort = WebProxyTransport.start(address, secret);
+                address = "127.0.0.1";
+                port = localPort != 0 ? localPort : 9;
+                username = "";
+                password = "";
+            } else {
+                WebProxyTransport.stop();
+            }
+        } else {
+            WebProxyTransport.stop();
         }
 
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
             if (a != 0 && !UserConfig.getInstance(a).isClientActivated()) {
                 continue;
             }
-            if (enabled && !TextUtils.isEmpty(address)) {
+            if (enabled && settings != null && settings.isValid()) {
                 native_setProxySettings(a, address, port, username, password, secret);
             } else {
                 native_setProxySettings(a, "", 1080, "", "", "");
@@ -1046,12 +1200,45 @@ public class ConnectionsManager extends BaseController {
         "https://raw.githack.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt"
     };
     private static final long WEBSOCKET_DOMAINS_TTL = 12L * 60L * 60L * 1000L;
+    private static final long WEBSOCKET_DOMAINS_RETRY = 30L * 60L * 1000L;
+    private static final int WEBSOCKET_DOMAINS_MAX_SIZE = 64 * 1024;
+    private static final long WEBSOCKET_DOMAINS_DEADLINE = 20L * 1000L;
     private static final String[] WEBSOCKET_FALLBACK_DOMAINS = {
         "virkgj.com", "vmmzovy.com", "mkuosckvso.com", "zaewayzmplad.com", "twdmbzcm.com",
         "awzwsldi.com", "clngqrflngqin.com", "tjacxbqtj.com", "bxaxtxmrw.com", "dmohrsgmohcrwb.com",
         "vwbmtmoi.com", "khgrre.com", "ulihssf.com", "tmhqsdqmfpmk.com", "xwuwoqbm.com"
     };
     private static volatile boolean webSocketDomainsRefreshing = false;
+
+    public static String normalizeWebSocketDomain(String value) {
+        if (value == null) {
+            return "";
+        }
+        String domain = value.trim().toLowerCase();
+        int schemeEnd = domain.indexOf("://");
+        if (schemeEnd >= 0) {
+            domain = domain.substring(schemeEnd + 3);
+        }
+        int slash = domain.indexOf('/');
+        if (slash >= 0) {
+            domain = domain.substring(0, slash);
+        }
+        if (domain.isEmpty() || domain.length() > 253 || domain.indexOf('.') < 0) {
+            return "";
+        }
+        for (String label : domain.split("\\.", -1)) {
+            if (label.isEmpty() || label.length() > 63 || label.startsWith("-") || label.endsWith("-")) {
+                return "";
+            }
+            for (int a = 0; a < label.length(); a++) {
+                char c = label.charAt(a);
+                if (!(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-')) {
+                    return "";
+                }
+            }
+        }
+        return domain;
+    }
 
     public static void setWebSocketEnabled(boolean enabled, String domain) {
         if (domain == null) {
@@ -1142,13 +1329,20 @@ public class ConnectionsManager extends BaseController {
         if (!force && haveCache && System.currentTimeMillis() - prefs.getLong("webSocketDomainsCacheTime", 0) < WEBSOCKET_DOMAINS_TTL) {
             return;
         }
+        if (!force && System.currentTimeMillis() - prefs.getLong("webSocketDomainsFailTime", 0) < WEBSOCKET_DOMAINS_RETRY) {
+            return;
+        }
         if (webSocketDomainsRefreshing) {
             return;
         }
         webSocketDomainsRefreshing = true;
-        Utilities.globalQueue.postRunnable(() -> {
+        Utilities.externalNetworkQueue.postRunnable(() -> {
             String valid = null;
+            long deadline = System.currentTimeMillis() + WEBSOCKET_DOMAINS_DEADLINE;
             for (String url : WEBSOCKET_DOMAINS_URLS) {
+                if (System.currentTimeMillis() > deadline) {
+                    break;
+                }
                 String body = fetchWebSocketDomains(url);
                 if (body == null) {
                     continue;
@@ -1161,35 +1355,173 @@ public class ConnectionsManager extends BaseController {
             }
             webSocketDomainsRefreshing = false;
             if (valid == null) {
+                MessagesController.getGlobalMainSettings().edit().putLong("webSocketDomainsFailTime", System.currentTimeMillis()).commit();
                 return;
             }
             SharedPreferences.Editor editor = MessagesController.getGlobalMainSettings().edit();
             editor.putString("webSocketDomainsCache", valid);
             editor.putLong("webSocketDomainsCacheTime", System.currentTimeMillis());
+            editor.remove("webSocketDomainsFailTime");
             editor.commit();
             AndroidUtilities.runOnUIThread(ConnectionsManager::pushWebSocketPool);
         });
     }
 
     private static String fetchWebSocketDomains(String url) {
+        InputStream is = null;
         try {
             URLConnection conn = new URL(url).openConnection();
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(8000);
             conn.setRequestProperty("User-Agent", "Mozilla/5.0");
-            InputStream is = conn.getInputStream();
+            is = conn.getInputStream();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int r;
             while ((r = is.read(buf)) != -1) {
+                if (bos.size() + r > WEBSOCKET_DOMAINS_MAX_SIZE) {
+                    return null;
+                }
                 bos.write(buf, 0, r);
             }
-            is.close();
             return new String(bos.toByteArray(), "UTF-8");
         } catch (Throwable e) {
             FileLog.e(e);
             return null;
+        } finally {
+            try {
+                if (is != null) {
+                    is.close();
+                }
+            } catch (Throwable ignore) {
+            }
         }
+    }
+
+    private static boolean isWebSocketHostName(String hostName) {
+        return hostName != null && hostName.startsWith("kws") && hostName.indexOf('.') > 3;
+    }
+
+    private static final HashMap<String, ResolvedDomain> webSocketDnsCache = new HashMap<>();
+    private static final HashMap<String, ArrayList<Long>> webSocketDnsWaiting = new HashMap<>();
+
+    private static boolean resolveWebSocketHostAsync(String hostName, long address) {
+        if (!isWebSocketHostName(hostName)) {
+            return false;
+        }
+        String cachedAddress = null;
+        boolean startResolve = false;
+        synchronized (webSocketDnsCache) {
+            ResolvedDomain cached = webSocketDnsCache.get(hostName);
+            if (cached != null && SystemClock.elapsedRealtime() - cached.ttl < 5 * 60 * 1000) {
+                cachedAddress = cached.getAddress();
+            } else {
+                ArrayList<Long> waiting = webSocketDnsWaiting.get(hostName);
+                if (waiting == null) {
+                    waiting = new ArrayList<>();
+                    webSocketDnsWaiting.put(hostName, waiting);
+                    startResolve = true;
+                }
+                if (!waiting.contains(address)) {
+                    waiting.add(address);
+                }
+            }
+        }
+        if (cachedAddress != null) {
+            native_onHostNameResolved(hostName, address, cachedAddress);
+            return true;
+        }
+        if (startResolve) {
+            DNS_THREAD_POOL_EXECUTOR.execute(() -> {
+                ResolvedDomain resolved = resolveWithSystemDns(hostName);
+                if (resolved == null) {
+                    resolved = resolveWebSocketHostWithRemoteDns(hostName);
+                }
+                ArrayList<Long> waiting;
+                synchronized (webSocketDnsCache) {
+                    if (resolved != null) {
+                        webSocketDnsCache.put(hostName, resolved);
+                    }
+                    waiting = webSocketDnsWaiting.remove(hostName);
+                }
+                if (waiting != null) {
+                    String result = resolved != null ? resolved.getAddress() : "";
+                    for (int a = 0, N = waiting.size(); a < N; a++) {
+                        native_onHostNameResolved(hostName, waiting.get(a), result);
+                    }
+                }
+            });
+        }
+        return true;
+    }
+
+    private static ResolvedDomain resolveWebSocketHostWithRemoteDns(String hostName) {
+        InputStream stream = null;
+        try {
+            URLConnection connection = new URL("https://www.google.com/resolve?name=" + hostName + "&type=A").openConnection();
+            connection.addRequestProperty("User-Agent", "Mozilla/5.0");
+            connection.addRequestProperty("Host", "dns.google.com");
+            connection.setConnectTimeout(1000);
+            connection.setReadTimeout(2000);
+            stream = connection.getInputStream();
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int read;
+            while ((read = stream.read(buffer)) > 0) {
+                if (body.size() + read > 32 * 1024) {
+                    return null;
+                }
+                body.write(buffer, 0, read);
+            }
+            JSONObject json = new JSONObject(new String(body.toByteArray(), "UTF-8"));
+            if (!json.has("Answer")) {
+                return null;
+            }
+            JSONArray answer = json.getJSONArray("Answer");
+            ArrayList<String> addresses = new ArrayList<>(answer.length());
+            for (int a = 0, N = answer.length(); a < N; a++) {
+                JSONObject record = answer.getJSONObject(a);
+                if (record.optInt("type", 0) == 1) {
+                    addresses.add(record.getString("data"));
+                }
+            }
+            if (!addresses.isEmpty()) {
+                return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+            }
+        } catch (Throwable e) {
+            FileLog.e(e, false);
+        } finally {
+            try {
+                if (stream != null) {
+                    stream.close();
+                }
+            } catch (Throwable ignore) {
+            }
+        }
+        return null;
+    }
+
+    private static ResolvedDomain resolveWithSystemDns(String hostName) {
+        try {
+            InetAddress[] resolved = InetAddress.getAllByName(hostName);
+            ArrayList<String> addresses = new ArrayList<>(resolved.length);
+            ArrayList<String> addressesIpv6 = new ArrayList<>(resolved.length);
+            for (InetAddress address : resolved) {
+                if (address.isAnyLocalAddress() || address.isLoopbackAddress() || address.isLinkLocalAddress() || address.isSiteLocalAddress() || address.isMulticastAddress()) {
+                    continue;
+                }
+                (address instanceof Inet6Address ? addressesIpv6 : addresses).add(address.getHostAddress());
+            }
+            if (addresses.isEmpty()) {
+                addresses = addressesIpv6;
+            }
+            if (!addresses.isEmpty()) {
+                return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+            }
+        } catch (Throwable e) {
+            FileLog.e(e, false);
+        }
+        return null;
     }
 
     private static String parseWebSocketDomains(String body) {
@@ -1221,7 +1553,7 @@ public class ConnectionsManager extends BaseController {
     public static native int native_getCurrentDatacenterId(int currentAccount);
     public static native long native_getCurrentAuthKeyId(int currentAccount);
     public static native int native_getTimeDifference(int currentAccount);
-    public static native void native_sendRequest(int currentAccount, long object, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken);
+    public static native void native_sendRequest(int currentAccount, long object, int flags, int datacenterId, int connectionType, boolean immediate, int requestToken, int downloadSize);
     public static native void native_cancelRequest(int currentAccount, int token, boolean notifyServer);
     public static native void native_cleanUp(int currentAccount, boolean resetKeys);
     public static native void native_cancelRequestsForGuid(int currentAccount, int guid);
@@ -1243,7 +1575,7 @@ public class ConnectionsManager extends BaseController {
     public static native void native_discardConnection(int currentAccount, int datacenterId, int connectionType);
     public static native void native_failNotRunningRequest(int currentAccount, int token);
     public static native void native_receivedIntegrityCheckClassic(int currentAccount, int requestToken, String nonce, String token);
-    public static native void native_receivedCaptchaResult(int currentAccount, int[] requestTokens, String token);
+    public static native void native_receivedCaptchaResult(int currentAccount, int requestToken, int generation, String token);
     public static native boolean native_isGoodPrime(byte[] prime, int g);
 
 
@@ -1828,34 +2160,6 @@ public class ConnectionsManager extends BaseController {
         }
     }
 
-    private static class FirebaseTask extends AsyncTask<Void, Void, NativeByteBuffer> {
-
-        private int currentAccount;
-
-        public FirebaseTask(int instance) {
-            super();
-            currentAccount = instance;
-        }
-
-        protected NativeByteBuffer doInBackground(Void... voids) {
-            Utilities.stageQueue.postRunnable(() -> {
-                if (BuildVars.LOGS_ENABLED) {
-                    FileLog.d("failed to get firebase result");
-                    FileLog.d("start dns txt task");
-                }
-                GoogleDnsLoadTask task = new GoogleDnsLoadTask(currentAccount);
-                task.executeOnExecutor(AsyncTask.THREAD_POOL_EXECUTOR, null, null, null);
-                currentTask = task;
-            });
-            return null;
-        }
-
-        @Override
-        protected void onPostExecute(NativeByteBuffer result) {
-
-        }
-    }
-
     public static long lastPremiumFloodWaitShown = 0;
     @Keep
     public static void onPremiumFloodWait(final int currentAccount, final int requestToken, boolean isUpload) {
@@ -1926,7 +2230,34 @@ public class ConnectionsManager extends BaseController {
     }
 
     @Keep
-    public static void onCaptchaCheck(final int currentAccount, final int requestToken, final String action, final String key_id) {
+    public static void onCaptchaCheck(final int currentAccount, final int requestToken, final int generation, final String action, final String key_id) {
         //CaptchaController.request(currentAccount, requestToken, action, key_id);
     }
+
+    public static native byte[] nativeTestGenerateClientHello(String domain);
+
+
+
+    public static class RequestException extends RuntimeException {
+        public final int code;
+        public final String text;
+
+        public RequestException(TLRPC.TL_error error) {
+            super(error != null && error.text != null ? error.text : null);
+            if (error != null) {
+                this.code = error.code;
+                this.text = error.text;
+            } else {
+                this.code = 0;
+                this.text = "NULL";
+            }
+        }
+
+        @Nullable
+        @Override
+        public String getMessage() {
+            return text;
+        }
+    }
+
 }

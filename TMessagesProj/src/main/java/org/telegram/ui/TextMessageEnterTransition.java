@@ -32,7 +32,7 @@ import android.view.View;
 import android.view.animation.LinearInterpolator;
 
 import androidx.core.graphics.ColorUtils;
-import androidx.recyclerview.widget.ChatListItemAnimator;
+import org.telegram.ui.recyclerview.ChatListItemAnimator;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.AnimationNotificationsLocker;
@@ -41,6 +41,7 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.UserConfig;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.ui.ActionBar.MessageDrawable;
 import org.telegram.ui.ActionBar.SimpleTextView;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Cells.ChatMessageCell;
@@ -107,6 +108,7 @@ public class TextMessageEnterTransition implements MessageEnterTransitionContain
     private AnimationNotificationsLocker notificationsLocker = new AnimationNotificationsLocker();
     MessageObject.TextLayoutBlock textLayoutBlock;
     Drawable fromMessageDrawable;
+    private final org.telegram.ui.Components.DevGramMessageFrame.Cache devgramBubbleShaders = new org.telegram.ui.Components.DevGramMessageFrame.Cache();
     ChatActivityEnterView enterView;
     private AnimatedEmojiSpan.EmojiGroupedSpans animatedEmojiStack;
 
@@ -407,7 +409,7 @@ public class TextMessageEnterTransition implements MessageEnterTransitionContain
         });
 
         if (SharedConfig.getDevicePerformanceClass() == SharedConfig.PERFORMANCE_CLASS_HIGH) {
-            Theme.MessageDrawable drawable = messageView.getCurrentBackgroundDrawable(true);
+            MessageDrawable drawable = messageView.getCurrentBackgroundDrawable(true);
             if (drawable != null) {
                 fromMessageDrawable = drawable.getTransitionDrawable(getThemedColor(Theme.key_chat_messagePanelBackground));
             }
@@ -492,19 +494,20 @@ public class TextMessageEnterTransition implements MessageEnterTransitionContain
         float drawableH = messageView.getBackgroundDrawableBottom() - messageView.getBackgroundDrawableTop();
         float drawableBottom = (drawableFromBottom - container.getY()) * (1f - progress) + (drawableToTop + drawableH) * progress;
         int drawableRight = (int) (messageViewX + messageView.getBackgroundDrawableRight() + dp(4) * (1f - progressX));
-        Theme.MessageDrawable drawable = null;
+        MessageDrawable drawable = null;
         if (!currentMessageObject.isAnimatedEmojiStickers()) {
             drawable = messageView.getCurrentBackgroundDrawable(true);
         }
 
 
         if (drawable != null) {
+            int dgStyle = messageView.getDevGramBubbleStyle();
             messageView.setBackgroundTopY(container.getTop() - listView.getTop());
             Drawable shadowDrawable = drawable.getShadowDrawable();
 
             if (alphaProgress != 1f && fromMessageDrawable != null) {
                 fromMessageDrawable.setBounds((int) drawableX, (int) drawableTop, drawableRight, (int) drawableBottom);
-                fromMessageDrawable.draw(canvas);
+                org.telegram.ui.Components.DevGramMessageFrame.drawReferenceBubble(canvas, fromMessageDrawable, devgramBubbleShaders, dgStyle);
             }
 
             if (shadowDrawable != null) {
@@ -517,7 +520,15 @@ public class TextMessageEnterTransition implements MessageEnterTransitionContain
             drawable.setAlpha((int) (255 * alphaProgress));
             drawable.setBounds((int) drawableX, (int) drawableTop, drawableRight, (int) drawableBottom);
             drawable.setDrawFullBubble(true);
-            drawable.draw(canvas);
+            org.telegram.ui.Components.DevGramMessageFrame.drawReferenceBubble(canvas, drawable, devgramBubbleShaders, dgStyle);
+            if (dgStyle != 0) {
+                if (!org.telegram.ui.Components.DevGramMessageFrame.reference(dgStyle)) {
+                    android.graphics.Rect bb = drawable.getBounds();
+                    android.graphics.Paint fill = org.telegram.ui.Components.DevGramMessageFrame.fillPaint(devgramBubbleShaders, dgStyle, bb.left, bb.top, bb.right, bb.bottom, alphaProgress);
+                    if (fill != null) drawable.draw(canvas, fill);
+                }
+                org.telegram.ui.Components.DevGramMessageFrame.drawBorder(canvas, drawable, devgramBubbleShaders, dgStyle, alphaProgress);
+            }
             drawable.setDrawFullBubble(false);
             drawable.setAlpha(255);
         }

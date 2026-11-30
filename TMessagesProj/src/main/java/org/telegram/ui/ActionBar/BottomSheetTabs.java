@@ -220,7 +220,7 @@ public class BottomSheetTabs extends FrameLayout {
     }
 
     private int backgroundColor;
-    private AnimatedColor backgroundColorAnimated = new AnimatedColor(this, 0, 200, CubicBezierInterpolator.EASE_OUT_QUINT);
+    private android.animation.ValueAnimator backgroundColorAnimator;
     private int tabColor;
     private AnimatedColor tabColorAnimated = new AnimatedColor(this, 0, 200, CubicBezierInterpolator.EASE_OUT_QUINT);
     private boolean tabIsDark;
@@ -232,20 +232,59 @@ public class BottomSheetTabs extends FrameLayout {
 
     public void setNavigationBarColor(int color, boolean animated) {
         if (color != backgroundColor) {
-            if (!actionBarLayout.startedTracking || actionBarLayout.animationInProgress) {
+            // условие на жест было перевёрнуто — цвет почти всегда прыгал без анимации;
+            // невидимые вкладки красим сразу
+            if (!isAttachedToWindow() || getHeight(true) <= 0 || actionBarLayout.startedTracking || actionBarLayout.animationInProgress) {
                 animated = false;
+            }
+            if (backgroundColorAnimator != null) {
+                backgroundColorAnimator.cancel();
+                backgroundColorAnimator = null;
             }
             backgroundColor = color;
             final boolean isDark = AndroidUtilities.computePerceivedBrightness(color) < .721f;
             tabColor = Theme.blendOver(color, Theme.multAlpha(0xFFFFFFFF, isDark ? .08f : .75f));
             tabIsDark = AndroidUtilities.computePerceivedBrightness(tabColor) < .721f;
             if (!animated) {
-                backgroundColorAnimated.set(backgroundColor, true);
+                backgroundPaint.setColor(backgroundColor);
                 tabColorAnimated.set(tabColor, true);
                 tabDarkAnimated.set(tabIsDark, true);
+            } else {
+                backgroundColorAnimator = android.animation.ValueAnimator.ofArgb(backgroundPaint.getColor(), backgroundColor);
+                backgroundColorAnimator.setDuration(200);
+                backgroundColorAnimator.setInterpolator(CubicBezierInterpolator.EASE_OUT_QUINT);
+                backgroundColorAnimator.addUpdateListener(a -> updateNavigationBarColor((int) a.getAnimatedValue()));
+                backgroundColorAnimator.start();
             }
             invalidate();
         }
+        updateNavigationBarColor(backgroundPaint.getColor());
+    }
+
+    // навбар под вкладками красится тем же цветом, что и сами вкладки
+    private void updateNavigationBarColor(int color) {
+        DrawerLayoutContainer drawerLayoutContainer = actionBarLayout.getDrawerLayoutContainer();
+        if (backgroundPaint.getColor() == color && (drawerLayoutContainer == null || drawerLayoutContainer.getInternalNavbarPaint().getColor() == color)) {
+            return;
+        }
+        backgroundPaint.setColor(color);
+        if (drawerLayoutContainer != null) {
+            drawerLayoutContainer.setInternalNavigationBarColor(color);
+        }
+        for (Runnable listener : invalidateListeners) {
+            listener.run();
+        }
+        invalidate();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        if (backgroundColorAnimator != null) {
+            backgroundColorAnimator.cancel();
+            backgroundColorAnimator = null;
+        }
+        backgroundPaint.setColor(backgroundColor);
+        super.onDetachedFromWindow();
     }
 
     public int currentAccount = UserConfig.selectedAccount;
@@ -430,6 +469,8 @@ public class BottomSheetTabs extends FrameLayout {
         TLRPC.User user = MessagesController.getInstance(tab.props.currentAccount).getUser(tab.props.botId);
         if (user != null) {
             botName = ContactsController.formatName(user.first_name, user.last_name);
+        } else if (tab.props.type == BotWebViewSheet.TYPE_FAKE_WEB_VIEW) {
+            botName = tab.props.buttonText;
         }
 
         final boolean[] clicked = new boolean[] { false };
@@ -457,7 +498,7 @@ public class BottomSheetTabs extends FrameLayout {
         });
         dialog[0].show();
         TextView textView = (TextView) dialog[0].getButton(AlertDialog.BUTTON_POSITIVE);
-        textView.setTextColor(Theme.getColor(Theme.key_text_RedBold));
+        ThemeBind.textColor(textView, Theme.key_text_RedBold);
     }
 
     public boolean removeTab(WebTabData tab, boolean destroy) {
@@ -577,8 +618,7 @@ public class BottomSheetTabs extends FrameLayout {
             return;
         }
 
-        backgroundPaint.setColor(backgroundColorAnimated.set(backgroundColor));
-        canvas.drawRect(0, 0, getWidth(), getHeight(), backgroundPaint);
+        // canvas.drawRect(0, 0, getWidth(), getHeight(), backgroundPaint);
         super.dispatchDraw(canvas);
 
         final int tabColor = tabColorAnimated.set(this.tabColor);
@@ -598,6 +638,10 @@ public class BottomSheetTabs extends FrameLayout {
                 drawable.draw(canvas, rect, dp(18), alpha, 1f);
             }
         }
+    }
+
+    public Paint getBackgroundPaint() {
+        return backgroundPaint;
     }
 
     public void setupTab(TabDrawable drawable) {
@@ -936,6 +980,8 @@ public class BottomSheetTabs extends FrameLayout {
         public BotWebViewContainer.MyWebView webView;
         public View view2;
         public Object proxy;
+        public boolean sameOrigin;
+        public String trustedOrigin;
         public int viewWidth, viewHeight;
         public int viewScroll;
         public boolean expanded;
@@ -1015,6 +1061,9 @@ public class BottomSheetTabs extends FrameLayout {
                 return title;
             }
             if (props == null) return "";
+            if (props.type == BotWebViewSheet.TYPE_FAKE_WEB_VIEW) {
+                return props.buttonText;
+            }
             TLRPC.User user = MessagesController.getInstance(props.currentAccount).getUser(props.botId);
             return UserObject.getUserName(user);
         }

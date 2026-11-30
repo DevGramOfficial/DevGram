@@ -8,12 +8,13 @@ on:
 jobs:
   linux:
     name: Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
       id-token: write
       attestations: write
     strategy:
+      fail-fast: false
       matrix:
         type: [debug, release]
         include:
@@ -67,25 +68,27 @@ jobs:
 
           echo "DUMMY_CONST=0" >> $vars
           echo "org.gradle.workers.max=1" >> $vars
-          echo "APP_ID=${{ secrets.APP_ID }}" >> $vars
-          echo "APP_HASH=${{ secrets.APP_HASH }}" >> $vars
-          echo "RELEASE_KEY_PASSWORD=${{ secrets.ALIAS_PASS }}" >> $vars
-          echo "RELEASE_KEY_ALIAS=${{ secrets.ALIAS_NAME }}" >> $vars
-          echo "RELEASE_STORE_PASSWORD=${{ secrets.KEYSTORE_PASS }}" >> $vars
+          [ -n "${{ secrets.APP_ID }}" ] && echo "APP_ID=${{ secrets.APP_ID }}" >> $vars || true
+          [ -n "${{ secrets.APP_HASH }}" ] && echo "APP_HASH=${{ secrets.APP_HASH }}" >> $vars || true
+          [ -n "${{ secrets.ALIAS_PASS }}" ] && echo "RELEASE_KEY_PASSWORD=${{ secrets.ALIAS_PASS }}" >> $vars || true
+          [ -n "${{ secrets.ALIAS_NAME }}" ] && echo "RELEASE_KEY_ALIAS=${{ secrets.ALIAS_NAME }}" >> $vars || true
+          [ -n "${{ secrets.KEYSTORE_PASS }}" ] && echo "RELEASE_STORE_PASSWORD=${{ secrets.KEYSTORE_PASS }}" >> $vars || true
           echo "RELEASE_KEYSTORE_FILE=$PWD/TMessagesProj/config/release.keystore" >> $vars
           echo "ADDITIONAL_BUILD_NUMBER=$ADDITIONAL_BUILD_NUMBER" >> $vars
           echo "USER_REPO=$USER_REPO" >> $vars
           echo "CHECK_UPDATES=${{ matrix.updates }}" >> $vars
-          echo "USER_ID_OWNER=${{ secrets.USER_ID_OWNER }}" >> $vars
-          echo "UPDATE_CHANNEL_USERNAME=${{ secrets.UPDATE_CHANNEL_USERNAME }}" >> $vars
+          [ -n "${{ secrets.USER_ID_OWNER }}" ] && echo "USER_ID_OWNER=${{ secrets.USER_ID_OWNER }}" >> $vars || true
+          [ -n "${{ secrets.UPDATE_CHANNEL_USERNAME }}" ] && echo "UPDATE_CHANNEL_USERNAME=${{ secrets.UPDATE_CHANNEL_USERNAME }}" >> $vars || true
           echo "LASTFM_API_KEY=${{ secrets.LASTFM_API_KEY }}" >> $vars
           echo "LASTFM_API_SECRET=${{ secrets.LASTFM_API_SECRET }}" >> $vars
-          echo "NATIVE_DEPS_NDK_DIR=${{ steps.setup-ndk-r21e.outputs.ndk-path }}" >> $vars
+          echo "NATIVE_DEPS_NDK_DIR=$ANDROID_HOME/ndk/27.2.12479018" >> $vars
 
           ###
           echo $ADDITIONAL_BUILD_NUMBER
           sudo apt update
           sudo apt -y install ninja-build meson unzip pip gperf
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+          rustup toolchain install 1.96.1 -t aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
           ./gradlew :TMessagesProj_App:${{ matrix.afat }}
 
           #grep BUILD_VERSION_STRING TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java | cut -d'"' -f 2 > ver.txt

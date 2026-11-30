@@ -22,14 +22,16 @@ public class DevGramTelemetry {
     private static volatile String installId;
 
     // Реально ли сейчас собираем краши: мастер-гейт И тумблер пользователя.
-    private static boolean crashesActive() {
+    static boolean crashesActive() {
         return COLLECT_CRASHES && DevGramConfig.crashlyticsEnabled;
     }
 
     // Вызвать один раз на старте приложения (ApplicationLoader).
     public static void init() {
         installCrashHandler(); // ставим всегда (чтобы работало и после включения тумблера без перезапуска)
-        Utilities.globalQueue.postRunnable(() -> {
+        startMemoryWatchdog();  // ловим утечки/раздувание памяти ДО OOM (снапшот в краш-отчёт)
+        DevGramExitReport.reportPendingAsync(); // нативные краши/ANR прошлых запусков (ApplicationExitInfo)
+        DevGramNetworkQueue.postRunnable(() -> {
             try {
                 if (crashesActive()) {
                     uploadPendingCrashes();
@@ -46,7 +48,7 @@ public class DevGramTelemetry {
     // Вызывается при переключении тумблеров «Сбор данных».
     public static void onSettingsChanged() {
         installCrashHandler();
-        Utilities.globalQueue.postRunnable(() -> {
+        DevGramNetworkQueue.postRunnable(() -> {
             try {
                 if (DevGramConfig.analyticsEnabled) {
                     logAppOpen(false); // при включении — обновить запись без накрутки счётчика открытий
@@ -135,7 +137,13 @@ public class DevGramTelemetry {
         try {
             java.io.StringWriter sw = new java.io.StringWriter();
             e.printStackTrace(new java.io.PrintWriter(sw));
-            String trace = sw.toString();
+            // Разбивка памяти в начало трейса — для OOM это решающая улика (где сидит память:
+            // java-куча, графика/битмапы или нативная), а стек OOM показывает лишь место
+            // неудачной аллокации-жертвы, а не причину.
+            String peak = readHighMem();
+            String trace = "[mem] " + memorySummary()
+                    + (peak.isEmpty() ? "" : "\n[mem-peak] " + peak)
+                    + "\n\n" + sw.toString();
             if (trace.length() > 8000) {
                 trace = trace.substring(0, 8000);
             }
@@ -152,6 +160,106 @@ public class DevGramTelemetry {
             fos.write(o.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             fos.close();
         } catch (Throwable ignore) {
+        }
+    }
+
+    // Краткая разбивка памяти на момент краша (всё в МБ). Для OOM показывает, что именно
+    // держит кучу: java_used (объекты), native (нативные аллокации), graphics (битмапы/GPU).
+    private static String memorySummary() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            Runtime rt = Runtime.getRuntime();
+            long max = rt.maxMemory() / 1048576L;
+            long used = (rt.totalMemory() - rt.freeMemory()) / 1048576L;
+            long nativeHeap = android.os.Debug.getNativeHeapAllocatedSize() / 1048576L;
+            sb.append("java_used=").append(used).append("MB/").append(max).append("MB");
+            sb.append(" native=").append(nativeHeap).append("MB");
+            try {
+                android.os.Debug.MemoryInfo mi = new android.os.Debug.MemoryInfo();
+                android.os.Debug.getMemoryInfo(mi);
+                sb.append(" graphics=").append(memStatMb(mi, "summary.graphics"));
+                sb.append(" total_pss=").append(memStatMb(mi, "summary.total-pss"));
+            } catch (Throwable ignore) {
+            }
+        } catch (Throwable e) {
+            return "?";
+        }
+        return sb.toString();
+    }
+
+    private static String memStatMb(android.os.Debug.MemoryInfo mi, String key) {
+        try {
+            return (Long.parseLong(mi.getMemoryStat(key)) / 1024L) + "MB";
+        } catch (Throwable e) {
+            return "?";
+        }
+    }
+
+    // ---- memory-watchdog: снимок при высокой памяти → в лог и в следующий краш-отчёт ----
+    // OOM-стек показывает лишь место неудачной аллокации, а не что забило память. Watchdog
+    // раз в 30с проверяет кучу/нативку и при высоком уровне сохраняет разбивку — она попадёт
+    // в след. краш-отчёт как [mem-peak], и по ней видно, что растёт (java/native/graphics).
+    private static volatile android.os.Handler memHandler;
+
+    private static synchronized void startMemoryWatchdog() {
+        if (memHandler != null) {
+            return;
+        }
+        try {
+            android.os.HandlerThread ht = new android.os.HandlerThread("dg-memwatch");
+            ht.start();
+            memHandler = new android.os.Handler(ht.getLooper());
+            memHandler.postDelayed(memTick, 30000);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static final Runnable memTick = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                Runtime rt = Runtime.getRuntime();
+                long max = rt.maxMemory();
+                long used = rt.totalMemory() - rt.freeMemory();
+                long nativeMb = android.os.Debug.getNativeHeapAllocatedSize() / 1048576L;
+                boolean high = (max > 0 && used * 100L / max >= 85L) || nativeMb >= 1200L;
+                if (high) {
+                    String snap = memorySummary();
+                    persistHighMem(snap);
+                    FileLog.d("[DevGram-memwatch] ВЫСОКАЯ ПАМЯТЬ: " + snap);
+                }
+            } catch (Throwable ignore) {
+            }
+            android.os.Handler h = memHandler;
+            if (h != null) {
+                h.postDelayed(this, 30000);
+            }
+        }
+    };
+
+    private static java.io.File highMemFile() {
+        return new java.io.File(crashesDir(), "lastmem.txt");
+    }
+
+    private static void persistHighMem(String snap) {
+        try {
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(highMemFile());
+            fos.write((System.currentTimeMillis() + " " + snap).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            fos.close();
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static String readHighMem() {
+        try {
+            java.io.File f = highMemFile();
+            if (!f.exists()) {
+                return "";
+            }
+            String s = readFile(f);
+            return s == null ? "" : s.trim();
+        } catch (Throwable e) {
+            return "";
         }
     }
 
@@ -239,5 +347,51 @@ public class DevGramTelemetry {
                 c.disconnect();
             }
         }
+    }
+
+    // Отправить готовый текст отчёта о сбое в RTDB (узел crashes_full).
+    // Нужно для НАТИВНЫХ крашей: их Java-обработчик не ловит, а при старт-краше
+    // приложение не успевает показать/скопировать отчёт в буфер. Отправка идёт по сети
+    // напрямую (не через буфер обмена), с привязкой к installId.
+    public static boolean uploadReport(String report) {
+        if (report == null || report.isEmpty()) {
+            return false;
+        }
+        String body;
+        try {
+            if (report.length() > 180000) {
+                report = report.substring(0, 180000) + "\n… (обрезано клиентом)\n";
+            }
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("ver", verName());
+            o.put("build", verCode());
+            o.put("android", android.os.Build.VERSION.SDK_INT);
+            o.put("model", android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL);
+            o.put("ts", System.currentTimeMillis());
+            o.put("report", report);
+            body = o.toString();
+        } catch (Throwable e) {
+            return false;
+        }
+        // Узел crashes открыт на запись (туда же пишет телеметрия); читаю админом с сервера.
+        // Ключ с префиксом full_ — чтобы отличать полный отчёт (с logcat) от обычной записи.
+        long ts = System.currentTimeMillis();
+        String key = "full_" + ts;
+        String url = RTDB + "/crashes/" + installId() + "/" + key + ".json";
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (put(url, body)) {
+                // крошечная запись в индекс: statbot читает только новые ключи индекса,
+                // а не обходит все установки (экономия трафика RTDB)
+                put(RTDB + "/crashes/_index/" + ts + "_" + installId() + ".json",
+                        org.json.JSONObject.quote(installId() + "/" + key));
+                return true;
+            }
+            try {
+                Thread.sleep(1500);
+            } catch (InterruptedException ie) {
+                return false;
+            }
+        }
+        return false;
     }
 }

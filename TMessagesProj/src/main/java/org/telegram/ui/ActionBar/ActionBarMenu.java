@@ -120,6 +120,7 @@ public class ActionBarMenu extends LinearLayout {
     }
 
     public ActionBarMenuItem addItemAt(int index, int id, int icon, CharSequence text, int backgroundColor, Drawable drawable, int width, CharSequence title, Theme.ResourcesProvider resourcesProvider) {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") && width == dp(48)) width = dp(44);
         ActionBarMenuItem menuItem = new ActionBarMenuItem(getContext(), this, backgroundColor, isActionMode ? parentActionBar.itemsActionModeColor : parentActionBar.itemsColor, text != null, resourcesProvider);
         menuItem.setTag(id);
         if (text != null) {
@@ -166,6 +167,7 @@ public class ActionBarMenu extends LinearLayout {
     }
 
     public LazyItem lazilyAddItem(int id, int icon, CharSequence text, int backgroundColor, Drawable drawable, int width, CharSequence title, Theme.ResourcesProvider resourcesProvider) {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") && width == dp(48)) width = dp(44);
         if (ids == null) {
             ids = new ArrayList<>();
         }
@@ -654,6 +656,28 @@ public class ActionBarMenu extends LinearLayout {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
     }
 
+    // Width the search field still occupies while it fades out after closing.
+    public int getClosingSearchFieldWidth() {
+        int width = 0;
+        for (int a = 0, N = getChildCount(); a < N; a++) {
+            final View view = getChildAt(a);
+            if (!(view instanceof ActionBarMenuItem)) continue;
+            final ActionBarMenuItem item = (ActionBarMenuItem) view;
+            if (!item.isSearchField() || !item.isSearchFieldVisible() || item.isSearchFieldVisible2()) continue;
+            View child = item.getSearchContainer();
+            while (child != null && child.getParent() != this) {
+                child = child.getParent() instanceof View ? (View) child.getParent() : null;
+            }
+            if (child == null || child.getVisibility() == GONE) continue;
+            width += child.getMeasuredWidth();
+            if (child.getLayoutParams() instanceof MarginLayoutParams) {
+                final MarginLayoutParams lp = (MarginLayoutParams) child.getLayoutParams();
+                width += lp.leftMargin + lp.rightMargin;
+            }
+        }
+        return width;
+    }
+
     public int getItemsWidth() {
         float mLeft = Float.POSITIVE_INFINITY;
         float mRight = Float.NEGATIVE_INFINITY;
@@ -693,5 +717,15 @@ public class ActionBarMenu extends LinearLayout {
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         return super.onTouchEvent(event);
+    }
+
+    private boolean centeredTitle;
+
+    public void setCenteredTitle(boolean centeredTitle) {
+        this.centeredTitle = centeredTitle;
+    }
+
+    public boolean isCenteredTitle() {
+        return centeredTitle;
     }
 }

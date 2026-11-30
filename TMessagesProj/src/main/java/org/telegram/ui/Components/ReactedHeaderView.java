@@ -29,6 +29,7 @@ import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.Vector;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeBind;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -65,7 +66,7 @@ public class ReactedHeaderView extends FrameLayout {
         addView(flickerLoadingView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.MATCH_PARENT));
 
         titleView = new TextView(context);
-        titleView.setTextColor(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem));
+        ThemeBind.textColor(titleView, Theme.key_actionBarDefaultSubmenuItem);
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
         titleView.setLines(1);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
@@ -79,7 +80,7 @@ public class ReactedHeaderView extends FrameLayout {
         iconView = new ImageView(context);
         addView(iconView, LayoutHelper.createFrameRelatively(24, 24, Gravity.START | Gravity.CENTER_VERTICAL, 11, 0, 0, 0));
         Drawable drawable = ContextCompat.getDrawable(context, R.drawable.msg_reactions).mutate();
-        drawable.setColorFilter(new PorterDuffColorFilter(Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon), PorterDuff.Mode.MULTIPLY));
+        ThemeBind.drawableColorFilter(this, drawable, Theme.key_actionBarDefaultSubmenuItemIcon, PorterDuff.Mode.MULTIPLY);
         iconView.setImageDrawable(drawable);
         iconView.setVisibility(View.GONE);
 
@@ -139,14 +140,14 @@ public class ReactedHeaderView extends FrameLayout {
                         for (Object obj : v.objects) {
                             if (obj instanceof Long) {
                                 long l = (long) obj;
-                                if (fromId != l) {
+                                if (fromId != l && !org.telegram.messenger.DevGramFilterController.isBlocked(currentAccount, l)) {
                                     usersToRequest.add(l);
                                     dates.add(0);
                                 }
                             } else if (obj instanceof TLRPC.TL_readParticipantDate) {
                                 long userId = ((TLRPC.TL_readParticipantDate) obj).user_id;
                                 int date = ((TLRPC.TL_readParticipantDate) obj).date;
-                                if (fromId != userId) {
+                                if (fromId != userId && !org.telegram.messenger.DevGramFilterController.isBlocked(currentAccount, userId)) {
                                     usersToRequest.add(userId);
                                     dates.add(date);
                                 }
@@ -273,7 +274,8 @@ public class ReactedHeaderView extends FrameLayout {
                         iconView.animate().alpha(1f).start();
                     }
                     for (TLRPC.User u : list.users) {
-                        if (message.messageOwner.from_id != null && u.id != message.messageOwner.from_id.user_id) {
+                        if (!org.telegram.messenger.DevGramFilterController.isBlocked(currentAccount, u.id)
+                                && message.messageOwner.from_id != null && u.id != message.messageOwner.from_id.user_id) {
                             boolean hasSame = false;
                             for (int i = 0; i < users.size(); i++) {
                                 if (users.get(i).dialogId == u.id) {
@@ -287,7 +289,8 @@ public class ReactedHeaderView extends FrameLayout {
                         }
                     }
                     for (TLRPC.Chat u : list.chats) {
-                        if (message.messageOwner.from_id != null && u.id != message.messageOwner.from_id.user_id) {
+                        if (!org.telegram.messenger.DevGramFilterController.isBlocked(currentAccount, -u.id)
+                                && message.messageOwner.from_id != null && u.id != message.messageOwner.from_id.user_id) {
                             boolean hasSame = false;
                             for (int i = 0; i < users.size(); i++) {
                                 if (users.get(i).dialogId == -u.id) {

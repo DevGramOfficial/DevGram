@@ -5,6 +5,7 @@
 package org.telegram.ui;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -14,13 +15,16 @@ import android.net.Uri;
 import android.os.Build;
 import android.text.TextPaint;
 import android.text.TextUtils;
+import android.text.method.PasswordTransformationMethod;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.forkgram.FolderIcons;
@@ -38,8 +42,11 @@ import org.telegram.messenger.Utilities;
 import org.telegram.messenger.browser.Browser;
 import org.telegram.messenger.forkgram.ForkOfflineTranscribe;
 import org.telegram.messenger.forkgram.ForkOfflineTranslate;
+import org.telegram.messenger.forkgram.ForkSettingsLock;
 import org.telegram.messenger.forkgram.HiddenAccountHelper;
+import org.telegram.messenger.forkgram.LinkReplacements;
 import org.telegram.messenger.forkgram.SettingsBackup;
+import org.telegram.messenger.forkgram.WebPublishConfig;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.ActionBarMenu;
 import org.telegram.ui.ActionBar.ActionBarMenuItem;
@@ -73,6 +80,11 @@ public class ForkSettingsActivity extends BaseFragment {
     public static final int ID_SHOW_NOTIFICATION_CONTENT = 3;
     public static final int ID_DROP_SCREENSHOT_CAPTION = 4;
     public static final int ID_HIDDEN_ACCOUNTS = 5;
+    public static final int ID_HIDE_SENSITIVE_PHONE = 6;
+    public static final int ID_HIDE_SENSITIVE_USERNAME = 7;
+    public static final int ID_HIDE_SENSITIVE_BIO = 8;
+    public static final int ID_HIDE_SENSITIVE_ID = 9;
+    public static final int ID_FORK_SETTINGS_LOCK = 98;
 
     public static final int ID_HIDE_IN_APP_HINTS = 10;
     public static final int ID_HIDE_BOTTOM_BUTTON = 11;
@@ -100,6 +112,7 @@ public class ForkSettingsActivity extends BaseFragment {
     public static final int ID_FORMAT_WITH_SECONDS = 36;
     public static final int ID_HIDE_AI_EDITOR = 37;
     public static final int ID_FORMATTING_MENU = 38;
+    public static final int ID_LINK_REPLACEMENTS = 39;
 
     public static final int ID_DISABLE_QUICK_REACTION = 40;
     public static final int ID_HIDE_MESSAGE_REACTIONS = 41;
@@ -109,7 +122,10 @@ public class ForkSettingsActivity extends BaseFragment {
     public static final int ID_SHOW_ARCHIVED_STICKERS = 45;
     public static final int ID_STICKER_SIZE = 46;
 
+    public static final int ID_INAPP_CAMERA = 50;
+    public static final int ID_SYSTEM_CAMERA = 51;
     public static final int ID_PHOTO_HAS_STICKER = 52;
+    public static final int ID_DISABLE_MOTION_PHOTO = 53;
     public static final int ID_DISABLE_FLIP_PHOTOS = 54;
     public static final int ID_REAR_VIDEO_MESSAGES = 55;
     public static final int ID_DISABLE_PLAY_VISIBLE_VIDEO_ON_VOLUME = 56;
@@ -137,6 +153,8 @@ public class ForkSettingsActivity extends BaseFragment {
 
     public static final int ID_LASTFM_LOGIN = 90;
 
+    public static final int ID_WEB_PUBLISH = 101;
+
     public static final int ID_EXPORT_SETTINGS = 95;
     public static final int ID_IMPORT_SETTINGS = 96;
 
@@ -149,10 +167,20 @@ public class ForkSettingsActivity extends BaseFragment {
     private ActionBarMenuItem searchItem;
     private String searchQuery = "";
     private int highlightItemId;
+    private boolean unlocked = true;
+    private AlertDialog unlockDialog;
 
     public ForkSettingsActivity highlight(int itemId) {
         highlightItemId = itemId;
         return this;
+    }
+
+    @Override
+    public boolean onFragmentCreate() {
+        // DevGram: замок настроек перенесён на панель DevGram (Чаты → Безопасность),
+        // здесь скрытую dev-панель кодом больше не запираем.
+        unlocked = true;
+        return super.onFragmentCreate();
     }
 
     private class StickerSizeCell extends FrameLayout {
@@ -292,9 +320,28 @@ public class ForkSettingsActivity extends BaseFragment {
         }
     }
 
+    private static String getForkSettingsLockText() {
+        return LocaleController.getString(ForkSettingsLock.hasCode() ? R.string.PasswordOn : R.string.PasswordOff);
+    }
+
+    private String getLinkReplacementsText() {
+        if (!LinkReplacements.isEnabled()) {
+            return LocaleController.getString(R.string.PasswordOff);
+        }
+        return Integer.toString(LinkReplacements.enabledCount());
+    }
+
     private String getHiddenAccountsText() {
         int hiddenCount = HiddenAccountHelper.getHiddenAccountsCount();
         return hiddenCount > 0 ? Integer.toString(hiddenCount) : LocaleController.getString(R.string.PasswordOff);
+    }
+
+    private String getWebPublishText() {
+        String base = WebPublishConfig.base().trim();
+        if (base.isEmpty()) {
+            return LocaleController.getString(R.string.PasswordOff);
+        }
+        return base;
     }
 
     @Override
@@ -345,6 +392,7 @@ public class ForkSettingsActivity extends BaseFragment {
             });
         searchItem.setSearchFieldHint(LocaleController.getString(R.string.Search));
         searchItem.setContentDescription(LocaleController.getString(R.string.Search));
+        searchItem.setVisibility(unlocked ? View.VISIBLE : View.GONE);
 
         fragmentView = new FrameLayout(context);
         fragmentView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
@@ -354,19 +402,46 @@ public class ForkSettingsActivity extends BaseFragment {
         listView.setGlowColor(Theme.getColor(Theme.key_avatar_backgroundActionBarBlue));
         frameLayout.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, Gravity.TOP | Gravity.LEFT));
 
-        if (highlightItemId != 0) {
-            final int itemId = highlightItemId;
-            highlightItemId = 0;
-            listView.highlightRow(() -> {
-                int position = listView.findPositionByItemId(itemId);
-                if (position >= 0) {
-                    listView.layoutManager.scrollToPositionWithOffset(position, AndroidUtilities.dp(60));
-                }
-                return position;
-            });
+        if (unlocked) {
+            applyHighlight();
         }
 
         return fragmentView;
+    }
+
+    private void applyHighlight() {
+        if (highlightItemId == 0 || listView == null) {
+            return;
+        }
+        final int itemId = highlightItemId;
+        highlightItemId = 0;
+        listView.highlightRow(() -> {
+            int position = listView.findPositionByItemId(itemId);
+            if (position >= 0) {
+                listView.layoutManager.scrollToPositionWithOffset(position, AndroidUtilities.dp(60));
+            }
+            return position;
+        });
+    }
+
+    @Override
+    public void onBecomeFullyVisible() {
+        super.onBecomeFullyVisible();
+        if (!unlocked) {
+            showUnlockDialog();
+        }
+    }
+
+    @Override
+    protected void onDialogDismiss(Dialog dialog) {
+        super.onDialogDismiss(dialog);
+        if (dialog != unlockDialog) {
+            return;
+        }
+        unlockDialog = null;
+        if (!unlocked && !isPaused() && !isFinishing()) {
+            AndroidUtilities.runOnUIThread(this::finishFragment);
+        }
     }
 
     private boolean isSearching() {
@@ -374,6 +449,9 @@ public class ForkSettingsActivity extends BaseFragment {
     }
 
     private void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
+        if (!unlocked) {
+            return;
+        }
         if (isSearching()) {
             fillSearchResults(items);
         } else {
@@ -450,6 +528,16 @@ public class ForkSettingsActivity extends BaseFragment {
             items.add(UItem.asButtonCheck(ID_HIDE_SENSITIVE_DATA, LocaleController.getString(R.string.HideSensitiveData), LocaleController.getString(R.string.ForkRestartRequired))
                 .setChecked(pref("hideSensitiveData", false)).setMultiline(true));
         }
+        if (SharedConfig.hideSensitiveData()) {
+            items.add(UItem.asButtonCheck(ID_HIDE_SENSITIVE_PHONE, LocaleController.getString(R.string.HideSensitivePhone), null)
+                .setChecked(pref("hideSensitivePhone", true)));
+            items.add(UItem.asButtonCheck(ID_HIDE_SENSITIVE_USERNAME, LocaleController.getString(R.string.HideSensitiveUsername), null)
+                .setChecked(pref("hideSensitiveUsername", true)));
+            items.add(UItem.asButtonCheck(ID_HIDE_SENSITIVE_BIO, LocaleController.getString(R.string.HideSensitiveBio), null)
+                .setChecked(pref("hideSensitiveBio", true)));
+            items.add(UItem.asButtonCheck(ID_HIDE_SENSITIVE_ID, LocaleController.getString(R.string.HideSensitiveId), null)
+                .setChecked(pref("hideSensitiveId", true)));
+        }
         items.add(UItem.asButtonCheck(ID_FORCE_BLOCK_SCREENSHOTS, LocaleController.getString(R.string.ForceBlockScreenshots), LocaleController.getString(R.string.ForceBlockScreenshotsInfo))
             .setChecked(pref("forceBlockScreenshots", false)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_SHOW_NOTIFICATION_CONTENT, LocaleController.getString(R.string.ShowNotificationContent), LocaleController.getString(R.string.ShowNotificationContentInfo))
@@ -459,6 +547,7 @@ public class ForkSettingsActivity extends BaseFragment {
         if (HiddenAccountHelper.shouldShowSettingsEntry(currentAccount)) {
             items.add(UItem.asSettingsCell(ID_HIDDEN_ACCOUNTS, LocaleController.getString(R.string.HiddenAccounts), getHiddenAccountsText()));
         }
+        // DevGram: «Замок настроек» перенесён на панель DevGram (Чаты → Безопасность).
         items.add(UItem.asShadow(null));
 
         items.add(UItem.asHeader(LocaleController.getString(R.string.ForkSectionAppearance)));
@@ -471,37 +560,130 @@ public class ForkSettingsActivity extends BaseFragment {
         items.add(UItem.asSettingsCell(ID_CUSTOM_TITLE, LocaleController.getString(R.string.EditAdminRank), prefs().getString("forkCustomTitle", "DevGram")));
         items.add(UItem.asShadow(null));
 
+        items.add(UItem.asHeader(LocaleController.getString(R.string.AvatarShape)));
+        items.add(searchable(UItem.asSlideView(
+            new String[]{
+                LocaleController.getString(R.string.AvatarShapeRound),
+                LocaleController.getString(R.string.AvatarShapeRounded),
+                LocaleController.getString(R.string.AvatarShapeSquare)
+            },
+            AndroidUtilities.avatarCornersType(),
+            index -> {
+                SharedPreferences.Editor editor = prefs().edit();
+                editor.putInt("avatarCorners", index);
+                editor.commit();
+            }).setId(ID_AVATAR_CORNERS), R.string.AvatarShape));
+        items.add(UItem.asShadow(LocaleController.getString(R.string.ForkRestartRequired)));
+
         items.add(UItem.asHeader(LocaleController.getString(R.string.ChatList)));
         items.add(UItem.asButtonCheck(ID_SYNC_PINS, LocaleController.getString(R.string.SyncPins), LocaleController.getString(R.string.SyncPinsInfo))
             .setChecked(pref("syncPins", true)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_UNMUTED_ON_TOP, LocaleController.getString(R.string.UnmutedOnTop), LocaleController.getString(R.string.UnmutedOnTopInfo))
             .setChecked(pref("unmutedOnTop", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_OPEN_ARCHIVE_ON_PULL, LocaleController.getString(R.string.OpenArchiveOnPull), LocaleController.getString(R.string.OpenArchiveOnPullInfo))
+            .setChecked(pref("openArchiveOnPull", true)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_HIDE_STORIES_IN_ARCHIVE, LocaleController.getString(R.string.HideStoriesInArchive), LocaleController.getString(R.string.HideStoriesInArchiveInfo))
             .setChecked(pref("hideStoriesInArchive", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_DISABLE_THUMBS_IN_DIALOG_LIST, LocaleController.getString(R.string.DisableThumbsInDialogList), LocaleController.getString(R.string.DisableThumbsInDialogListInfo))
+            .setChecked(pref("disableThumbsInDialogList", false)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_DISABLE_GLOBAL_SEARCH, LocaleController.getString(R.string.DisableGlobalSearch), LocaleController.getString(R.string.DisableGlobalSearchInfo))
             .setChecked(pref("disableGlobalSearch", false)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_HIDE_CONTACTS_IN_DIALOGS, LocaleController.getString(R.string.HideContactsInDialogs), LocaleController.getString(R.string.HideContactsInDialogsInfo))
             .setChecked(pref("hideContactsInDialogs", false)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_ENABLE_LAST_SEEN_DOTS, LocaleController.getString(R.string.EnableLastSeenDots), LocaleController.getString(R.string.EnableLastSeenDotsInfo))
             .setChecked(pref("enableLastSeenDots", true)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_HIDE_ALL_CHATS_TAB, LocaleController.getString(R.string.HideAllChatsTab), LocaleController.getString(R.string.HideAllChatsTabInfo))
+            .setChecked(pref("hideAllChatsTab", false)).setMultiline(true));
         items.add(UItem.asSettingsCell(ID_DEFAULT_FOLDER, LocaleController.getString(R.string.DefaultFolder), getDefaultFolderText()));
         items.add(UItem.asShadow(null));
 
+        items.add(UItem.asHeader(LocaleController.getString(R.string.FolderTabsStyle)));
+        items.add(searchable(UItem.asSlideView(
+            new String[]{
+                LocaleController.getString(R.string.FolderTabsStyleText),
+                LocaleController.getString(R.string.FolderTabsStyleIconText),
+                LocaleController.getString(R.string.FolderTabsStyleIcon)
+            },
+            FolderIcons.folderTabsStyle(),
+            index -> {
+                SharedPreferences.Editor editor = prefs().edit();
+                editor.putInt("folderTabsStyle", index);
+                editor.commit();
+                getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);
+            }).setId(ID_FOLDER_TABS_STYLE), R.string.FolderTabsStyle));
+        items.add(UItem.asShadow(LocaleController.getString(R.string.FolderTabsStyleInfo)));
+
         items.add(UItem.asHeader(LocaleController.getString(R.string.FilterChats)));
+        items.add(UItem.asButtonCheck(ID_REPLACE_FORWARD, LocaleController.getString(R.string.ReplaceForward), LocaleController.getString(R.string.ReplaceForwardInfo))
+            .setChecked(pref("replaceForward", true)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_MENTION_BY_NAME, LocaleController.getString(R.string.MentionByName), LocaleController.getString(R.string.MentionByNameInfo))
+            .setChecked(pref("mentionByName", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_HIDE_SEND_AS, LocaleController.getString(R.string.HideSendAs), LocaleController.getString(R.string.HideSendAsInfo))
+            .setChecked(pref("hideSendAs", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_DISABLE_LINK_PREVIEW_BY_DEFAULT, LocaleController.getString(R.string.DisableLinkPreviewByDefault), LocaleController.getString(R.string.DisableLinkPreviewByDefaultInfo))
+            .setChecked(pref("disableLinkPreviewByDefault", false)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_DELETE_ALL_UNPINNED, LocaleController.getString(R.string.AddDeleteAllUnpinnedMessages), LocaleController.getString(R.string.AddDeleteAllUnpinnedMessagesInfo))
             .setChecked(pref("addItemToDeleteAllUnpinnedMessages", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_DISABLE_SLIDE_TO_NEXT_CHANNEL, LocaleController.getString(R.string.DisableSlideToNextChannel), LocaleController.getString(R.string.DisableSlideToNextChannelInfo))
+            .setChecked(pref("disableSlideToNextChannel", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_FORMAT_WITH_SECONDS, LocaleController.getString(R.string.FormatWithSeconds), LocaleController.getString(R.string.FormatWithSecondsInfo))
+            .setChecked(pref("formatWithSeconds", false)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_HIDE_AI_EDITOR, LocaleController.getString(R.string.HideAiEditor), LocaleController.getString(R.string.HideAiEditorInfo))
             .setChecked(pref("hideAiEditor", false)).setMultiline(true));
         items.add(UItem.asSettingsCell(ID_FORMATTING_MENU, LocaleController.getString(R.string.FormattingMenu), null));
+        items.add(UItem.asSettingsCell(ID_LINK_REPLACEMENTS, LocaleController.getString(R.string.ReplaceLinksOnPaste), getLinkReplacementsText()));
         items.add(UItem.asShadow(null));
 
         items.add(UItem.asHeader(LocaleController.getString(R.string.Reactions)));
+        items.add(UItem.asButtonCheck(ID_DISABLE_QUICK_REACTION, LocaleController.getString(R.string.DisableQuickReaction), LocaleController.getString(R.string.DisableQuickReactionInfo))
+            .setChecked(pref("disableQuickReaction", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_HIDE_MESSAGE_REACTIONS, LocaleController.getString(R.string.HideMessageReactions), LocaleController.getString(R.string.HideMessageReactionsInfo))
+            .setChecked(pref("hideMessageReactions", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_HIDE_SAVED_MESSAGES_TAGS, LocaleController.getString(R.string.HideSavedMessagesTags), LocaleController.getString(R.string.HideSavedMessagesTagsInfo))
+            .setChecked(pref("hideSavedMessagesTags", false)).setMultiline(true));
         items.add(UItem.asButtonCheck(ID_DISABLE_LOCKED_ANIMATED_EMOJI, LocaleController.getString(R.string.DisableLockedAnimatedEmoji), LocaleController.getString(R.string.DisableLockedAnimatedEmojiInfo))
             .setChecked(pref("disableLockedAnimatedEmoji", false)).setMultiline(true));
         items.add(UItem.asShadow(null));
 
+        items.add(UItem.asHeader(LocaleController.getString(R.string.StickersName)));
+        items.add(UItem.asButtonCheck(ID_FULL_RECENT_STICKERS, LocaleController.getString(R.string.FullRecentStickers), LocaleController.getString(R.string.FullRecentStickersInfo))
+            .setChecked(pref("fullRecentStickers", true)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_SHOW_ARCHIVED_STICKERS, LocaleController.getString(R.string.ShowArchivedStickers), LocaleController.getString(R.string.ShowArchivedStickersInfo))
+            .setChecked(pref("showArchivedStickers", false)).setMultiline(true));
+        items.add(UItem.asShadow(null));
+
+        items.add(UItem.asHeader(LocaleController.getString(R.string.StickerSize)));
+        if (stickerSizeCell == null) {
+            stickerSizeCell = new StickerSizeCell(getContext());
+        }
+        items.add(searchable(UItem.asCustom(ID_STICKER_SIZE, stickerSizeCell), R.string.StickerSize));
+        items.add(UItem.asShadow(null));
+
+        items.add(UItem.asHeader(LocaleController.getString(R.string.ForkSectionMedia)));
+        items.add(UItem.asButtonCheck(ID_INAPP_CAMERA, LocaleController.getString(R.string.InAppCamera), LocaleController.getString(R.string.InAppCameraInfo))
+            .setChecked(pref("inappCamera", true)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_SYSTEM_CAMERA, LocaleController.getString(R.string.SystemCamera), LocaleController.getString(R.string.SystemCameraInfo))
+            .setChecked(pref("systemCamera", false))
+            .setEnabled(SharedConfig.inappCamera)
+            .setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_PHOTO_HAS_STICKER, LocaleController.getString(R.string.PhotoHasSticker), LocaleController.getString(R.string.PhotoHasStickerInfo))
+            .setChecked(pref("photoHasSticker", true)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_DISABLE_MOTION_PHOTO, LocaleController.getString(R.string.DisableMotionPhoto), LocaleController.getString(R.string.DisableMotionPhotoInfo))
+            .setChecked(pref("disableMotionPhoto", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_DISABLE_FLIP_PHOTOS, LocaleController.getString(R.string.DisableFlipPhotos), LocaleController.getString(R.string.DisableFlipPhotosInfo))
+            .setChecked(pref("disableFlipPhotos", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_REAR_VIDEO_MESSAGES, LocaleController.getString(R.string.RearVideoMessages), LocaleController.getString(R.string.RearVideoMessagesInfo))
+            .setChecked(pref("rearVideoMessages", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_DISABLE_PLAY_VISIBLE_VIDEO_ON_VOLUME, LocaleController.getString(R.string.DisablePlayVisibleVideoOnVolume), LocaleController.getString(R.string.DisablePlayVisibleVideoOnVolumeInfo))
+            .setChecked(pref("disablePlayVisibleVideoOnVolume", false)).setMultiline(true));
+        items.add(UItem.asButtonCheck(ID_DISABLE_RECENT_FILES_ATTACHMENT, LocaleController.getString(R.string.DisableRecentFilesAttachment), LocaleController.getString(R.string.DisableRecentFilesAttachmentInfo))
+            .setChecked(pref("disableRecentFilesAttachment", false)).setMultiline(true));
+        items.add(UItem.asShadow(null));
+
         items.add(UItem.asHeader(LocaleController.getString(R.string.ForkSectionVoice)));
         items.add(UItem.asSettingsCell(ID_VOICE_QUALITY, LocaleController.getString(R.string.VoiceMessageQuality), getVoiceQualityText()));
+        items.add(UItem.asButtonCheck(ID_DISABLE_AUTOPLAY_NEXT_VOICE, LocaleController.getString(R.string.DisableAutoplayNextVoice), LocaleController.getString(R.string.DisableAutoplayNextVoiceInfo))
+            .setChecked(pref("disableAutoplayNextVoice", false)).setMultiline(true));
         items.add(UItem.asSettingsCell(ID_OFFLINE_STT, LocaleController.getString(R.string.OfflineTranscription), getOfflineTranscriberText()));
         items.add(UItem.asCheck(ID_CLOUDFLARE_ENABLE_STT, LocaleController.getString(R.string.CloudflareEnableSTT))
             .setChecked(SharedConfig.cfEnableStt));
@@ -529,7 +711,7 @@ public class ForkSettingsActivity extends BaseFragment {
         items.add(UItem.asSettingsCell(ID_UNIFIED_PUSH, LocaleController.getString(R.string.UnifiedPush), null));
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             items.add(UItem.asButtonCheck(ID_SATELLITE_DATA_SAVING, LocaleController.getString(R.string.SatelliteDataSaving), LocaleController.getString(R.string.SatelliteDataSavingInfo))
-                    .setChecked(pref("satelliteDataSaving", true)).setMultiline(true));
+                .setChecked(pref("satelliteDataSaving", true)).setMultiline(true));
         }
         items.add(UItem.asSettingsCell(ID_UPDATE_CHECK_INTERVAL, LocaleController.getString(R.string.UpdateCheckInterval), getUpdateIntervalText()));
         if (AndroidUtilities.isTabletInternal()) {
@@ -547,6 +729,10 @@ public class ForkSettingsActivity extends BaseFragment {
             items.add(UItem.asSettingsCell(ID_LASTFM_LOGIN, R.drawable.ic_lastfm, "Last.fm"));
             items.add(UItem.asShadow(null));
         }
+
+        items.add(UItem.asHeader(LocaleController.getString(R.string.WebPublishSection)));
+        items.add(UItem.asSettingsCell(ID_WEB_PUBLISH, org.telegram.messenger.DevGramNewBadge.mark(LocaleController.getString(R.string.WebPublish), org.telegram.messenger.DevGramNewBadge.WEB_PUBLISH), getWebPublishText()));
+        items.add(UItem.asShadow(LocaleController.getString(R.string.WebPublishInfo)));
 
         items.add(UItem.asHeader(LocaleController.getString(R.string.ForkSectionBackup)));
         items.add(UItem.asSettingsCell(ID_EXPORT_SETTINGS, LocaleController.getString(R.string.ExportSettings), ""));
@@ -577,6 +763,15 @@ public class ForkSettingsActivity extends BaseFragment {
 
         if (id == ID_HIDE_SENSITIVE_DATA) {
             toggle("hideSensitiveData", item, view);
+            listView.adapter.update(true);
+        } else if (id == ID_HIDE_SENSITIVE_PHONE) {
+            toggle("hideSensitivePhone", item, view);
+        } else if (id == ID_HIDE_SENSITIVE_USERNAME) {
+            toggle("hideSensitiveUsername", item, view);
+        } else if (id == ID_HIDE_SENSITIVE_BIO) {
+            toggle("hideSensitiveBio", item, view);
+        } else if (id == ID_HIDE_SENSITIVE_ID) {
+            toggle("hideSensitiveId", item, view);
         } else if (id == ID_FORCE_BLOCK_SCREENSHOTS) {
             toggle("forceBlockScreenshots", item, view);
             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.didSetPasscode, false);
@@ -586,6 +781,12 @@ public class ForkSettingsActivity extends BaseFragment {
             toggle("dropScreenshotCaption", item, view);
         } else if (id == ID_HIDDEN_ACCOUNTS) {
             presentFragment(new HiddenAccountsActivity());
+        } else if (id == ID_FORK_SETTINGS_LOCK) {
+            if (ForkSettingsLock.hasCode()) {
+                showCurrentCodeDialog(this::showForkSettingsLockActions);
+            } else {
+                showSetCodeDialog(false);
+            }
 
         } else if (id == ID_HIDE_IN_APP_HINTS) {
             toggle("hideInAppHints", item, view);
@@ -599,29 +800,85 @@ public class ForkSettingsActivity extends BaseFragment {
         } else if (id == ID_UNMUTED_ON_TOP) {
             toggle("unmutedOnTop", item, view);
             MessagesController.getInstance(currentAccount).sortDialogs(null);
+        } else if (id == ID_OPEN_ARCHIVE_ON_PULL) {
+            toggle("openArchiveOnPull", item, view);
         } else if (id == ID_HIDE_STORIES_IN_ARCHIVE) {
             toggle("hideStoriesInArchive", item, view);
+        } else if (id == ID_DISABLE_THUMBS_IN_DIALOG_LIST) {
+            toggle("disableThumbsInDialogList", item, view);
         } else if (id == ID_DISABLE_GLOBAL_SEARCH) {
             toggle("disableGlobalSearch", item, view);
         } else if (id == ID_HIDE_CONTACTS_IN_DIALOGS) {
             toggle("hideContactsInDialogs", item, view);
         } else if (id == ID_ENABLE_LAST_SEEN_DOTS) {
             toggle("enableLastSeenDots", item, view);
+        } else if (id == ID_HIDE_ALL_CHATS_TAB) {
+            toggle("hideAllChatsTab", item, view);
+            getNotificationCenter().postNotificationName(NotificationCenter.dialogFiltersUpdated);
         } else if (id == ID_DEFAULT_FOLDER) {
             showDefaultFolderDialog();
 
+        } else if (id == ID_REPLACE_FORWARD) {
+            toggle("replaceForward", item, view);
+        } else if (id == ID_MENTION_BY_NAME) {
+            toggle("mentionByName", item, view);
+        } else if (id == ID_HIDE_SEND_AS) {
+            toggle("hideSendAs", item, view);
+        } else if (id == ID_DISABLE_LINK_PREVIEW_BY_DEFAULT) {
+            toggle("disableLinkPreviewByDefault", item, view);
         } else if (id == ID_DELETE_ALL_UNPINNED) {
             toggle("addItemToDeleteAllUnpinnedMessages", item, view);
+        } else if (id == ID_DISABLE_SLIDE_TO_NEXT_CHANNEL) {
+            toggle("disableSlideToNextChannel", item, view);
+        } else if (id == ID_FORMAT_WITH_SECONDS) {
+            toggle("formatWithSeconds", item, view);
         } else if (id == ID_HIDE_AI_EDITOR) {
             toggle("hideAiEditor", item, view);
         } else if (id == ID_FORMATTING_MENU) {
             presentFragment(new FormattingMenuActivity());
+        } else if (id == ID_LINK_REPLACEMENTS) {
+            presentFragment(new LinkReplacementsActivity());
 
+        } else if (id == ID_DISABLE_QUICK_REACTION) {
+            toggle("disableQuickReaction", item, view);
+        } else if (id == ID_HIDE_MESSAGE_REACTIONS) {
+            toggle("hideMessageReactions", item, view);
+        } else if (id == ID_HIDE_SAVED_MESSAGES_TAGS) {
+            toggle("hideSavedMessagesTags", item, view);
         } else if (id == ID_DISABLE_LOCKED_ANIMATED_EMOJI) {
             toggle("disableLockedAnimatedEmoji", item, view);
+        } else if (id == ID_FULL_RECENT_STICKERS) {
+            toggle("fullRecentStickers", item, view);
+        } else if (id == ID_SHOW_ARCHIVED_STICKERS) {
+            if (toggle("showArchivedStickers", item, view)) {
+                MediaDataController.getInstance(currentAccount).loadArchivedStickerSets();
+            }
+
+        } else if (id == ID_INAPP_CAMERA) {
+            SharedConfig.toggleInappCamera();
+            setCellChecked(view, SharedConfig.inappCamera);
+            listView.adapter.update(true);
+        } else if (id == ID_SYSTEM_CAMERA) {
+            if (SharedConfig.inappCamera) {
+                toggle("systemCamera", item, view);
+            }
+        } else if (id == ID_PHOTO_HAS_STICKER) {
+            toggle("photoHasSticker", item, view);
+        } else if (id == ID_DISABLE_MOTION_PHOTO) {
+            toggle("disableMotionPhoto", item, view);
+        } else if (id == ID_DISABLE_FLIP_PHOTOS) {
+            toggle("disableFlipPhotos", item, view);
+        } else if (id == ID_REAR_VIDEO_MESSAGES) {
+            toggle("rearVideoMessages", item, view);
+        } else if (id == ID_DISABLE_PLAY_VISIBLE_VIDEO_ON_VOLUME) {
+            toggle("disablePlayVisibleVideoOnVolume", item, view);
+        } else if (id == ID_DISABLE_RECENT_FILES_ATTACHMENT) {
+            toggle("disableRecentFilesAttachment", item, view);
 
         } else if (id == ID_VOICE_QUALITY) {
             showVoiceQualityDialog();
+        } else if (id == ID_DISABLE_AUTOPLAY_NEXT_VOICE) {
+            toggle("disableAutoplayNextVoice", item, view);
         } else if (id == ID_OFFLINE_STT) {
             showOfflineTranscriberDialog();
         } else if (id == ID_CLOUDFLARE_ENABLE_STT) {
@@ -675,6 +932,9 @@ public class ForkSettingsActivity extends BaseFragment {
         } else if (id == ID_LASTFM_LOGIN) {
             presentFragment(new LastFmLoginActivity());
 
+        } else if (id == ID_WEB_PUBLISH) {
+            presentFragment(new WebPublishSettingsActivity());
+
         } else if (id == ID_EXPORT_SETTINGS) {
             exportSettings();
         } else if (id == ID_IMPORT_SETTINGS) {
@@ -682,9 +942,237 @@ public class ForkSettingsActivity extends BaseFragment {
         }
     }
 
+    private CodeFieldContainer createCodeContainer(Context context, Utilities.Callback<CodeFieldContainer> onCompleted) {
+        CodeFieldContainer container = new CodeFieldContainer(context) {
+            @Override
+            protected void processNextPressed() {
+                onCompleted.run(this);
+            }
+        };
+        container.setNumbersCount(4, CodeFieldContainer.TYPE_PASSCODE);
+        for (CodeNumberField field : container.codeField) {
+            field.setShowSoftInputOnFocusCompat(true);
+            field.setTransformationMethod(PasswordTransformationMethod.getInstance());
+            field.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 24);
+        }
+        return container;
+    }
+
+    private static LinearLayout wrapCodeContainer(Context context, CodeFieldContainer container) {
+        LinearLayout layout = new LinearLayout(context);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(4), AndroidUtilities.dp(24), AndroidUtilities.dp(4));
+        layout.addView(container, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+        return layout;
+    }
+
+    private static void focusCodeContainer(CodeFieldContainer container) {
+        container.codeField[0].requestFocus();
+        AndroidUtilities.runOnUIThread(() -> AndroidUtilities.showKeyboard(container.codeField[0]), 100);
+    }
+
+    private static void clearCodeContainer(CodeFieldContainer container) {
+        for (CodeNumberField field : container.codeField) {
+            field.setText("");
+        }
+        container.codeField[0].requestFocus();
+    }
+
+    private static void showCodeError(CodeFieldContainer container) {
+        try {
+            container.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+        } catch (Exception ignore) {
+        }
+        clearCodeContainer(container);
+        for (CodeNumberField field : container.codeField) {
+            field.animateErrorProgress(1f);
+        }
+        AndroidUtilities.shakeViewSpring(container, 10, () -> AndroidUtilities.runOnUIThread(() -> {
+            for (CodeNumberField field : container.codeField) {
+                field.animateErrorProgress(0f);
+            }
+        }, 150));
+    }
+
+    private void showUnlockDialog() {
+        if (unlockDialog != null || unlocked) {
+            return;
+        }
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        final Utilities.Callback<CodeFieldContainer> onCompleted = container -> {
+            if (!ForkSettingsLock.checkCode(container.getCode())) {
+                showCodeError(container);
+                return;
+            }
+            unlocked = true;
+            AndroidUtilities.hideKeyboard(container);
+            dialogRef[0].dismiss();
+            if (searchItem != null) {
+                searchItem.setVisibility(View.VISIBLE);
+            }
+            if (listView != null) {
+                listView.adapter.update(false);
+            }
+            applyHighlight();
+        };
+
+        CodeFieldContainer container = createCodeContainer(context, onCompleted);
+        AlertDialog.Builder builder = new AlertDialog.Builder(context);
+        builder.setTitle(LocaleController.getString(R.string.ForkSettingsTitle));
+        builder.setMessage(LocaleController.getString(R.string.ForkSettingsLockUnlockInfo));
+        builder.setView(wrapCodeContainer(context, container));
+        builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
+        builder.setPositiveButton(LocaleController.getString(R.string.Continue), null);
+
+        AlertDialog dialog = builder.create();
+        dialogRef[0] = dialog;
+        if (showDialog(dialog) == null) {
+            return;
+        }
+        unlockDialog = dialog;
+        focusCodeContainer(container);
+        View button = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (button != null) {
+            button.setOnClickListener(v -> onCompleted.run(container));
+        }
+    }
+
+    private void showCurrentCodeDialog(Runnable onVerified) {
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        final Utilities.Callback<CodeFieldContainer> onCompleted = container -> {
+            if (!ForkSettingsLock.checkCode(container.getCode())) {
+                showCodeError(container);
+                return;
+            }
+            AndroidUtilities.hideKeyboard(container);
+            dialogRef[0].dismiss();
+            onVerified.run();
+        };
+
+        CodeFieldContainer container = createCodeContainer(context, onCompleted);
+        AlertDialog.Builder builder = new AlertDialog.Builder(context);
+        builder.setTitle(LocaleController.getString(R.string.ForkSettingsLock));
+        builder.setMessage(LocaleController.getString(R.string.ForkSettingsLockConfirmCurrentCodeInfo));
+        builder.setView(wrapCodeContainer(context, container));
+        builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
+        builder.setPositiveButton(LocaleController.getString(R.string.Continue), null);
+
+        AlertDialog dialog = builder.create();
+        dialogRef[0] = dialog;
+        if (showDialog(dialog) == null) {
+            return;
+        }
+        focusCodeContainer(container);
+        View button = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (button != null) {
+            button.setOnClickListener(v -> onCompleted.run(container));
+        }
+    }
+
+    private void showForkSettingsLockActions() {
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        CharSequence[] actions = new CharSequence[] {
+            LocaleController.getString(R.string.ForkSettingsLockChangeCode),
+            LocaleController.getString(R.string.ForkSettingsLockRemoveCode)
+        };
+        AlertDialog.Builder builder = new AlertDialog.Builder(context);
+        builder.setTitle(LocaleController.getString(R.string.ForkSettingsLock));
+        builder.setItems(actions, (dialog, which) -> {
+            if (which == 0) {
+                showSetCodeDialog(true);
+            } else {
+                showRemoveCodeDialog();
+            }
+        });
+        showDialog(builder.create());
+    }
+
+    private void showSetCodeDialog(boolean replacing) {
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        final String[] firstCode = new String[1];
+        final Utilities.Callback<CodeFieldContainer> onCompleted = container -> {
+            String code = container.getCode();
+            if (!ForkSettingsLock.isValidCode(code)) {
+                showCodeError(container);
+                return;
+            }
+            if (firstCode[0] == null) {
+                firstCode[0] = code;
+                clearCodeContainer(container);
+                dialogRef[0].setMessage(LocaleController.getString(R.string.ForkSettingsLockConfirmCodeInfo));
+                return;
+            }
+            if (!TextUtils.equals(firstCode[0], code)) {
+                firstCode[0] = null;
+                dialogRef[0].setMessage(LocaleController.getString(R.string.ForkSettingsLockCodesDoNotMatch));
+                showCodeError(container);
+                return;
+            }
+            ForkSettingsLock.setCode(code);
+            AndroidUtilities.hideKeyboard(container);
+            dialogRef[0].dismiss();
+            listView.adapter.update(true);
+        };
+
+        CodeFieldContainer container = createCodeContainer(context, onCompleted);
+        AlertDialog.Builder builder = new AlertDialog.Builder(context);
+        builder.setTitle(LocaleController.getString(replacing ? R.string.ForkSettingsLockChangeCode : R.string.ForkSettingsLockSetCode));
+        builder.setMessage(LocaleController.getString(R.string.ForkSettingsLockInfo));
+        builder.setView(wrapCodeContainer(context, container));
+        builder.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
+        builder.setPositiveButton(LocaleController.getString(R.string.Save), null);
+
+        AlertDialog dialog = builder.create();
+        dialogRef[0] = dialog;
+        if (showDialog(dialog) == null) {
+            return;
+        }
+        focusCodeContainer(container);
+        View button = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (button != null) {
+            button.setOnClickListener(v -> onCompleted.run(container));
+        }
+    }
+
+    private void showRemoveCodeDialog() {
+        Context context = getParentActivity();
+        if (context == null) {
+            return;
+        }
+        AlertDialog dialog = new AlertDialog.Builder(context)
+            .setTitle(LocaleController.getString(R.string.ForkSettingsLockRemoveCode))
+            .setMessage(LocaleController.getString(R.string.ForkSettingsLockRemoveCodeConfirm))
+            .setNegativeButton(LocaleController.getString(R.string.Cancel), null)
+            .setPositiveButton(LocaleController.getString(R.string.Remove), (d, which) -> {
+                ForkSettingsLock.removeCode();
+                listView.adapter.update(true);
+            })
+            .create();
+        showDialog(dialog);
+        TextView button = (TextView) dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        if (button != null) {
+            button.setTextColor(Theme.getColor(Theme.key_text_RedBold));
+        }
+    }
+
     private void showCustomTitleDialog(View view) {
         final String defaultValue = "DevGram";
-        org.telegram.messenger.forkgram.ForkDialogs.CreateFieldAlert(
+        org.telegram.messenger.forkgram.ForkDialogs.createFieldAlert(
             getContext(),
             LocaleController.getString(R.string.EditAdminRank),
             prefs().getString("forkCustomTitle", defaultValue),
@@ -713,18 +1201,22 @@ public class ForkSettingsActivity extends BaseFragment {
     }
 
     private void showWebSocketDomainDialog() {
-        org.telegram.messenger.forkgram.ForkDialogs.CreateFieldAlert(
+        org.telegram.messenger.forkgram.ForkDialogs.createFieldAlert(
             getContext(),
             LocaleController.getString(R.string.WebSocketDomain),
             prefs().getString("webSocketDomain", ""),
             (result) -> {
-                result = result.trim();
+                String domain = org.telegram.tgnet.ConnectionsManager.normalizeWebSocketDomain(result);
+                if (domain.isEmpty() && !result.trim().isEmpty()) {
+                    org.telegram.ui.Components.BulletinFactory.of(this).createErrorBulletin(LocaleController.getString(R.string.InvalidFormatError)).show();
+                    return null;
+                }
                 SharedPreferences.Editor editor = prefs().edit();
-                editor.putString("webSocketDomain", result);
+                editor.putString("webSocketDomain", domain);
                 editor.commit();
                 listView.adapter.update(false);
                 if (prefs().getBoolean("webSocketTransport", false)) {
-                    org.telegram.tgnet.ConnectionsManager.setWebSocketEnabled(true, result);
+                    org.telegram.tgnet.ConnectionsManager.setWebSocketEnabled(true, domain);
                 }
                 return null;
             });

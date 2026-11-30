@@ -14,9 +14,9 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import org.telegram.messenger.DevGramLocale;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.DevGramPlugins;
-import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.R;
 import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.AlertDialog;
@@ -31,7 +31,7 @@ import org.telegram.ui.Components.UniversalRecyclerView;
 import java.util.ArrayList;
 import java.util.List;
 
-public class DevGramPluginsActivity extends BaseFragment {
+public class DevGramPluginsActivity extends DevGramSettingsFragment {
 
     private UniversalRecyclerView listView;
     private final ArrayList<String[]> rows = new ArrayList<>();
@@ -43,7 +43,7 @@ public class DevGramPluginsActivity extends BaseFragment {
     public View createView(Context context) {
         actionBar.setBackButtonImage(R.drawable.ic_ab_back);
         actionBar.setAllowOverlayTitle(true);
-        actionBar.setTitle("Плагины");
+        actionBar.setTitle(DevGramLocale.text("Плагины"));
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
             public void onItemClick(int id) {
@@ -56,12 +56,85 @@ public class DevGramPluginsActivity extends BaseFragment {
         });
         actionBar.createMenu().addItem(BTN_SYSTEM, R.drawable.msg_info); // «i» — система плагинов
 
-        FrameLayout content = new FrameLayout(context);
         listView = new UniversalRecyclerView(this, this::fillItems, this::onItemClick, null);
-        listView.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray, resourceProvider));
-        content.addView(listView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, Gravity.FILL));
-        actionBar.setAdaptiveBackground(listView);
+        org.telegram.ui.Components.DevGramSettingsLayout content =
+                new org.telegram.ui.Components.DevGramSettingsLayout(context, actionBar, listView, resourceProvider);
+        createCatalogButton(context, content);
         return fragmentView = content;
+    }
+
+    // Плавающая кнопка «Каталог» снизу по центру: прячется при прокрутке вниз, появляется при прокрутке вверх.
+    private static final int CATALOG_BUTTON_HEIGHT = 60;
+    private View catalogButton;
+    private boolean catalogButtonScrollShown = true;
+    private int catalogButtonInset;
+    private final me.vkryl.android.animator.BoolAnimator catalogButtonVisibility = new me.vkryl.android.animator.BoolAnimator(0,
+            (id, factor, fraction, callee) -> updateCatalogButtonPosition(),
+            org.telegram.ui.Components.CubicBezierInterpolator.EASE_OUT_QUINT, 380, true);
+
+    private void createCatalogButton(Context context, FrameLayout parent) {
+        android.text.SpannableStringBuilder text = new android.text.SpannableStringBuilder(DevGramLocale.text("C Каталог"));
+        text.setSpan(new org.telegram.ui.Components.ColoredImageSpan(R.drawable.settings_business), 0, 1, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+
+        org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor source = new org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor();
+        source.setColor(getThemedColor(Theme.key_windowBackgroundWhite));
+        ProfileActivity.Button2 button = new ProfileActivity.Button2(context);
+        button.setBackground(new org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory(source)
+                .create(button, new org.telegram.ui.Components.blur3.drawable.color.BlurredBackgroundColorProviderThemed(resourceProvider, Theme.key_windowBackgroundWhite))
+                .setPadding(AndroidUtilities.dp(8))
+                .setRadius(AndroidUtilities.dp(22)));
+        org.telegram.ui.Components.ScaleStateListAnimator.apply(button, 0.02f, 1.2f);
+
+        org.telegram.ui.Stories.recorder.ButtonWithCounterView inner = new org.telegram.ui.Stories.recorder.ButtonWithCounterView(context, resourceProvider);
+        inner.setUseWrapContent(true);
+        inner.setPadding(AndroidUtilities.dp(16), 0, AndroidUtilities.dp(16), 0);
+        inner.setRoundRadius(19);
+        inner.setText(text, false);
+        inner.setStateListAnimator(null);
+        inner.setOnClickListener(v -> presentFragment(new DevGramPluginCatalogActivity()));
+        button.addView(inner, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.MATCH_PARENT, Gravity.CENTER));
+        button.setOnClickListener(v -> presentFragment(new DevGramPluginCatalogActivity()));
+        catalogButton = button;
+        parent.addView(button, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, CATALOG_BUTTON_HEIGHT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
+        listView.addOnScrollListener(new androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrolled(@androidx.annotation.NonNull androidx.recyclerview.widget.RecyclerView recyclerView, int dx, int dy) {
+                if (dy != 0) {
+                    catalogButtonScrollShown = dy < 0;
+                }
+                updateCatalogButton(true);
+            }
+        });
+        updateCatalogButton(false);
+        updateCatalogButtonPosition();
+    }
+
+    private void updateCatalogButton(boolean animated) {
+        // у самого конца списка кнопку показываем всегда, чтобы её можно было найти
+        boolean show = catalogButtonScrollShown || listView == null || !listView.canScrollVertically(1);
+        catalogButtonVisibility.setValue(show, animated);
+    }
+
+    private void updateCatalogButtonPosition() {
+        if (catalogButton == null) {
+            return;
+        }
+        float value = catalogButtonVisibility.getFloatValue();
+        catalogButton.setTranslationY(-catalogButtonInset + AndroidUtilities.dp(CATALOG_BUTTON_HEIGHT) * (1f - value));
+        catalogButton.setAlpha(value);
+        catalogButton.setVisibility(value > 0f ? View.VISIBLE : View.INVISIBLE);
+    }
+
+    @Override
+    public void onInsets(int left, int top, int right, int bottom) {
+        super.onInsets(left, top, right, bottom);
+        catalogButtonInset = bottom;
+        updateCatalogButtonPosition();
+        if (listView != null) {
+            // запас снизу под кнопку, чтобы она не перекрывала последнюю карточку
+            listView.setPadding(listView.getPaddingLeft(), listView.getPaddingTop(), listView.getPaddingRight(), bottom + AndroidUtilities.dp(CATALOG_BUTTON_HEIGHT));
+        }
     }
 
     private void fillItems(ArrayList<UItem> items, UniversalAdapter adapter) {
@@ -71,12 +144,9 @@ public class DevGramPluginsActivity extends BaseFragment {
             rows.add(s.split("\u001f", -1));
         }
 
-        items.add(UItem.asButton(BTN_CATALOG, R.drawable.devgram_plugins, "Каталог плагинов", "Найти и установить"));
-        items.add(UItem.asShadow(null));
-
-        items.add(UItem.asHeader("Плагины (" + rows.size() + ")"));
+        items.add(UItem.asHeader(DevGramLocale.text("Плагины (") + rows.size() + ")"));
         if (rows.isEmpty()) {
-            items.add(UItem.asShadow("Плагинов нет."));
+            items.add(UItem.asShadow(DevGramLocale.text("Плагинов нет. Найдите их в каталоге.")));
         } else {
             for (String[] p : rows) {
                 items.add(UItem.asCustom(createPluginCard(getContext(), p)));
@@ -163,6 +233,9 @@ public class DevGramPluginsActivity extends BaseFragment {
             on[0] = !on[0];
             sw.setChecked(on[0], true);
             DevGramPlugins.setEnabled(id, on[0]);
+            if (listView != null && listView.adapter != null) {
+                listView.adapter.update(true);
+            }
         });
 
         card.addView(header, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
@@ -194,14 +267,14 @@ public class DevGramPluginsActivity extends BaseFragment {
         // Настройки плагина — иконка-шестерёнка (только если у плагина есть настройки)
         if (DevGramPlugins.hasSettings(id)) {
             ImageView setBtn = iconButton(context, R.drawable.outline_profile_settings,
-                    Theme.getColor(Theme.key_windowBackgroundWhiteBlueText), "Настройки плагина");
+                    Theme.getColor(Theme.key_windowBackgroundWhiteBlueText), DevGramLocale.text("Настройки плагина"));
             setBtn.setOnClickListener(v -> presentFragment(new DevGramPluginSettingsActivity(id, pname)));
             actions.addView(setBtn, LayoutHelper.createLinear(38, 38));
         }
 
         // Поделиться — открыть меню пересылки и отправить файл плагина
         ImageView shareBtn = iconButton(context, R.drawable.filled_share,
-                Theme.getColor(Theme.key_windowBackgroundWhiteBlueText), "Поделиться плагином");
+                Theme.getColor(Theme.key_windowBackgroundWhiteBlueText), DevGramLocale.text("Поделиться плагином"));
         shareBtn.setOnClickListener(v -> sharePlugin(filename, pname));
         actions.addView(shareBtn, LayoutHelper.createLinear(38, 38, 0f, Gravity.CENTER_VERTICAL, 4, 0, 0, 0));
 
@@ -209,22 +282,22 @@ public class DevGramPluginsActivity extends BaseFragment {
         actions.addView(spacer, LayoutHelper.createLinear(0, 1, 1f));
 
         TextView del = new TextView(context);
-        del.setText("Удалить");
+        del.setText(DevGramLocale.text("Удалить"));
         del.setTextColor(Theme.getColor(Theme.key_text_RedRegular));
         del.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         del.setTypeface(AndroidUtilities.bold());
         del.setPadding(AndroidUtilities.dp(8), AndroidUtilities.dp(8), AndroidUtilities.dp(4), AndroidUtilities.dp(4));
         del.setOnClickListener(v -> {
             AlertDialog.Builder b = new AlertDialog.Builder(getParentActivity());
-            b.setTitle("Удалить плагин");
-            b.setMessage("Удалить «" + pname + "»?");
-            b.setPositiveButton("Удалить", (d2, w) -> {
+            b.setTitle(DevGramLocale.text("Удалить плагин"));
+            b.setMessage(DevGramLocale.text("Удалить «") + pname + DevGramLocale.text("»?"));
+            b.setPositiveButton(DevGramLocale.text("Удалить"), (d2, w) -> {
                 DevGramPlugins.delete(id, filename);
                 if (listView != null && listView.adapter != null) {
                     listView.adapter.update(true);
                 }
             });
-            b.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
+            b.setNegativeButton(DevGramLocale.getString(R.string.Cancel), null);
             showDialog(b.create());
         });
         actions.addView(del, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT));
@@ -259,37 +332,62 @@ public class DevGramPluginsActivity extends BaseFragment {
         return iv;
     }
 
-    // Поделиться файлом плагина: открываем системное меню отправки (в т.ч. переслать в чат Telegram).
+    // Поделиться файлом плагина внутри приложения: выбор чатов Telegram → файл уходит туда документом.
     private void sharePlugin(String filename, String pname) {
-        try {
-            if (filename == null || filename.isEmpty()) {
-                return;
-            }
-            java.io.File file = new java.io.File(DevGramPlugins.pluginsDir(), filename);
-            if (!file.exists()) {
-                org.telegram.ui.Components.BulletinFactory.of(this)
-                        .createErrorBulletin("Файл плагина не найден").show();
-                return;
-            }
-            android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_SEND);
-            // единый функционал: .dgplugin — это архив, .py/.plugin — исходник
-            intent.setType(filename.endsWith(".dgplugin") ? "application/octet-stream" : "text/x-python");
-            android.net.Uri uri;
-            if (android.os.Build.VERSION.SDK_INT >= 24) {
-                uri = androidx.core.content.FileProvider.getUriForFile(getParentActivity(),
-                        org.telegram.messenger.ApplicationLoader.getApplicationId() + ".provider", file);
-                intent.setFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } else {
-                uri = android.net.Uri.fromFile(file);
-            }
-            intent.putExtra(android.content.Intent.EXTRA_STREAM, uri);
-            intent.putExtra(android.content.Intent.EXTRA_SUBJECT, pname);
-            getParentActivity().startActivity(android.content.Intent.createChooser(intent, "Поделиться плагином"));
-        } catch (Throwable e) {
-            org.telegram.messenger.FileLog.e(e);
-            org.telegram.ui.Components.BulletinFactory.of(this)
-                    .createErrorBulletin("Не удалось поделиться").show();
+        if (filename == null || filename.isEmpty()) {
+            return;
         }
+        java.io.File file = new java.io.File(DevGramPlugins.pluginsDir(), filename);
+        if (!file.exists()) {
+            org.telegram.ui.Components.BulletinFactory.of(this)
+                    .createErrorBulletin(DevGramLocale.text("Файл плагина не найден")).show();
+            return;
+        }
+        android.os.Bundle args = new android.os.Bundle();
+        args.putBoolean("onlySelect", true);
+        args.putInt("dialogsType", DialogsActivity.DIALOGS_TYPE_FORWARD);
+        args.putBoolean("canSelectTopics", true);
+        DialogsActivity picker = new DialogsActivity(args);
+        picker.setDelegate((fragment, dids, message, param, notify, scheduleDate, scheduleRepeatPeriod, topicsFragment) -> {
+            try {
+                // копия во внешнем кэше Telegram: файлы из внутренней папки приложения Telegram
+                // отправлять отказывается (защита от утечки служебных данных)
+                java.io.File dir = new java.io.File(org.telegram.messenger.FileLoader.checkDirectory(org.telegram.messenger.FileLoader.MEDIA_DIR_CACHE), "plugin_share");
+                dir.mkdirs();
+                java.io.File copy = new java.io.File(dir, filename);
+                try (java.io.FileInputStream in = new java.io.FileInputStream(file);
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(copy)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                java.util.ArrayList<String> paths = new java.util.ArrayList<>();
+                paths.add(copy.getAbsolutePath());
+                for (int i = 0; i < dids.size(); i++) {
+                    long did = dids.get(i).dialogId;
+                    org.telegram.messenger.MessageObject replyTo = null;
+                    long topicId = dids.get(i).topicId;
+                    if (topicId != 0) {
+                        org.telegram.tgnet.TLRPC.TL_forumTopic topic = getMessagesController().getTopicsController().findTopic(-did, topicId);
+                        if (topic != null && topic.topicStartMessage != null) {
+                            replyTo = new org.telegram.messenger.MessageObject(currentAccount, topic.topicStartMessage, false, false);
+                            replyTo.isTopicMainMessage = true;
+                        }
+                    }
+                    org.telegram.messenger.SendMessagesHelper.prepareSendingDocuments(getAccountInstance(), paths, paths, null,
+                            i == 0 && message != null && message.length() > 0 ? message.toString() : null, null, did,
+                            replyTo, replyTo, null, null, null, notify, scheduleDate, null, null, 0, false, 0);
+                }
+                fragment.finishFragment();
+                org.telegram.ui.Components.BulletinFactory.of(DevGramPluginsActivity.this).createSimpleBulletin(R.raw.forward,
+                        dids.size() == 1 ? DevGramLocale.text("Плагин «") + pname + DevGramLocale.text("» отправлен") : DevGramLocale.text("Плагин «") + pname + DevGramLocale.text("» отправлен в ") + dids.size() + DevGramLocale.text(" чата")).show();
+            } catch (Throwable e) {
+                org.telegram.messenger.FileLog.e(e);
+                org.telegram.ui.Components.BulletinFactory.of(fragment).createErrorBulletin(DevGramLocale.text("Не удалось отправить плагин")).show();
+            }
+            return true;
+        });
+        presentFragment(picker);
     }
 
     /**

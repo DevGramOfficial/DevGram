@@ -16,7 +16,7 @@
     <string name="ForkSectionBots">Bots und Browser</string>
     <string name="ForkSectionSystem">System und Updates</string>
     <string name="WebSocketTransport">Verbindung über WebSocket</string>
-    <string name="WebSocketTransportInfo">Leitet den DevGram-Datenverkehr über eine verschlüsselte WebSocket-Verbindung (WSS). Kann helfen, wenn die normale Verbindung gedrosselt oder blockiert wird. Lass das Domain-Feld leer, um automatisch aktualisierte öffentliche Relays zu verwenden, oder gib deine eigene Domain für mehr Zuverlässigkeit ein. Deaktivieren, wenn die Verbindung nicht mehr funktioniert.</string>
+    <string name="WebSocketTransportInfo">Leitet den Telegram-Datenverkehr über eine verschlüsselte WebSocket-Verbindung (WSS). Kann helfen, wenn die normale Verbindung gedrosselt oder blockiert wird. Lass das Domain-Feld leer, um automatisch aktualisierte öffentliche Relays zu verwenden, oder gib deine eigene Domain für mehr Zuverlässigkeit ein. Öffentliche Relays werden von Dritten betrieben und sehen deine IP-Adresse und Verbindungs-Metadaten, aber nicht den Inhalt deiner Nachrichten. Deaktivieren, wenn die Verbindung nicht mehr funktioniert.</string>
     <string name="WebSocketDomain">WebSocket-Domain</string>
     <string name="WebSocketDomainAuto">Automatisch</string>
     <string name="ForkSectionBackup">Sicherung</string>
@@ -32,6 +32,9 @@
     <string name="OfflineTranscriptionInfo">Die Transkription läuft auf deinem Gerät über eine separate Engine-App, etwa **Scrib** aus F-Droid.</string>
     <string name="OfflineTranscriptionMissing">App nicht installiert</string>
     <string name="OfflineTranscriptionNoModel">Noch kein Modell heruntergeladen. Öffne %1$s, um ein Sprachmodell herunterzuladen.</string>
+    <string name="VideoSubtitles">Untertitel</string>
+    <string name="VideoSubtitlesGenerating">Untertitel werden erstellt…</string>
+    <string name="VideoSubtitlesUnavailable">Lade das Video herunter, um Untertitel zu erstellen</string>
     <string name="DropScreenshotCaptionInfo">Bildunterschrift entfernen, wenn ein Screenshot aus einer anderen App geteilt wird.</string>
     <string name="HideInAppHintsInfo">Werbebanner in der Chatliste und den Geburtstagshinweis in Chats ausblenden.</string>
     <string name="HideBottomButtonInfo">Die untere Leistenschaltfläche (Stumm, Beitreten) leeren und Tippen darauf ignorieren.</string>
@@ -87,7 +90,7 @@
     <string name="formatterDay12HSec">h:mm:ss a</string>
     <string name="CopyWithoutProtocol">Ohne Protokoll kopieren</string>
     <!--fork settings view-->
-    <string name="ForkSettingsTitle">Einstellungen des Fork-Clients</string>
+    <string name="ForkSettingsTitle">Einstellungen des DevGram-clients</string>
     <string name="ForkCheckUpdate">Updates überprüfen</string>
     <string name="SquareAvatars">Quadratische Avatare</string>
     <string name="AvatarShape">Avatar-Form</string>
@@ -108,6 +111,10 @@
     <string name="RearVideoMessages">Rückkamera in Video-Nachrichten</string>
     <string name="ReplaceForward">Ursprüngliche Weiterleitung ersetzen</string>
     <string name="HideSensitiveData">Empfindliche Daten ausblenden</string>
+    <string name="HideSensitivePhone">Telefonnummer ausblenden</string>
+    <string name="HideSensitiveUsername">Benutzernamen ausblenden</string>
+    <string name="HideSensitiveBio">Bio ausblenden</string>
+    <string name="HideSensitiveId">Konto-ID ausblenden</string>
     <string name="SystemCamera">Systemkamera für Fotos verwenden</string>
     <string name="SystemCameraInfo">Nur im Anhangs-Dialog</string>
     <string name="MentionByName">Benutzer beim Namen erwähnen</string>

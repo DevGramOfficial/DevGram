@@ -33,6 +33,7 @@ import android.widget.TextView;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.LocaleController;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.AvatarSpan;
 import org.telegram.ui.Components.AnimationProperties;
 import org.telegram.ui.Components.CubicBezierInterpolator;
@@ -98,11 +99,11 @@ public class TextCheckCell extends FrameLayout {
         super(context);
         this.resourcesProvider = resourcesProvider;
 
-        this.padding = padding;
+        this.padding = padding = org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 16 : padding;
 
         textView = new TextView(context);
-        textView.setTextColor(Theme.getColor(dialog ? Theme.key_dialogTextBlack : Theme.key_windowBackgroundWhiteBlackText, resourcesProvider));
-        textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+        ThemeBind.textColor(textView, dialog ? Theme.key_dialogTextBlack : Theme.key_windowBackgroundWhiteBlackText, resourcesProvider);
+        textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 17 : 16);
         textView.setLines(1);
         textView.setMaxLines(1);
         textView.setSingleLine(true);
@@ -111,8 +112,8 @@ public class TextCheckCell extends FrameLayout {
         addView(textView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT) | Gravity.TOP, LocaleController.isRTL ? 70 : padding, 0, LocaleController.isRTL ? padding : 70, 0));
 
         valueTextView = new TextView(context);
-        valueTextView.setTextColor(Theme.getColor(dialog ? Theme.key_dialogIcon : Theme.key_windowBackgroundWhiteGrayText2, resourcesProvider));
-        valueTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+        ThemeBind.textColor(valueTextView, dialog ? Theme.key_dialogIcon : Theme.key_windowBackgroundWhiteGrayText2, resourcesProvider);
+        valueTextView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 14 : 13);
         valueTextView.setGravity(LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT);
         valueTextView.setLines(1);
         valueTextView.setMaxLines(1);
@@ -123,7 +124,7 @@ public class TextCheckCell extends FrameLayout {
 
         checkBox = new Switch(context, resourcesProvider);
         checkBox.setColors(Theme.key_switchTrack, Theme.key_switchTrackChecked, Theme.key_windowBackgroundWhite, Theme.key_windowBackgroundWhite);
-        addView(checkBox, LayoutHelper.createFrame(37, 20, (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL, 22, 0, 22, 0));
+        addView(checkBox, LayoutHelper.createFrame(org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 51 : 37, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 31 : 20, (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 16 : 22, 0, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 16 : 22, 0));
 
         setClipChildren(false);
 
@@ -149,7 +150,7 @@ public class TextCheckCell extends FrameLayout {
         if (isMultiline) {
             super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED));
         } else {
-            super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(valueTextView.getVisibility() == VISIBLE ? 64 : height) + (needDivider ? 1 : 0), MeasureSpec.EXACTLY));
+            super.onMeasure(MeasureSpec.makeMeasureSpec(MeasureSpec.getSize(widthMeasureSpec), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(AndroidUtilities.dp(valueTextView.getVisibility() == VISIBLE ? 64 : org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 52 : height) + (needDivider ? 1 : 0), MeasureSpec.EXACTLY));
         }
     }
 
@@ -194,11 +195,11 @@ public class TextCheckCell extends FrameLayout {
         addView(valueTextView, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT) | Gravity.TOP, LocaleController.isRTL ? 64 : padding, 36, LocaleController.isRTL ? padding : 64, 0));
 
         removeView(checkBox);
-        addView(checkBox, LayoutHelper.createFrame(37, 20, (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL, 22, 0, 22, 0));
+        addView(checkBox, LayoutHelper.createFrame(org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 51 : 37, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 31 : 20, (LocaleController.isRTL ? Gravity.LEFT : Gravity.RIGHT) | Gravity.CENTER_VERTICAL, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 16 : 22, 0, org.telegram.messenger.DevGramSwiftgramDesign.section("settings") ? 16 : 22, 0));
     }
 
     public void setColors(int key, int switchKey, int switchKeyChecked, int switchThumb, int switchThumbChecked) {
-        textView.setTextColor(Theme.getColor(key, resourcesProvider));
+        ThemeBind.textColor(textView, key, resourcesProvider);
         checkBox.setColors(switchKey, switchKeyChecked, switchThumb, switchThumbChecked);
         textView.setTag(key);
     }
@@ -399,11 +400,9 @@ public class TextCheckCell extends FrameLayout {
         if (needDivider) {
             Paint dividerPaint = resourcesProvider != null ? resourcesProvider.getPaint(Theme.key_paint_divider) : Theme.dividerPaint;
             if (dividerPaint != null) {
-                if (imageView != null) {
-                    canvas.drawLine(LocaleController.isRTL ? 0 : padding, getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? padding : 0), getMeasuredHeight() - 1, dividerPaint);
-                } else {
-                    canvas.drawLine(LocaleController.isRTL ? 0 : AndroidUtilities.dp(20), getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? AndroidUtilities.dp(20) : 0), getMeasuredHeight() - 1, dividerPaint);
-                }
+                // отступ по видимой иконке: у скрытой иконки разделитель раньше начинался с её отступа
+                int inset = imageView != null && imageView.getVisibility() == VISIBLE ? padding - AndroidUtilities.dp(3) : AndroidUtilities.dp(20);
+                canvas.drawLine(LocaleController.isRTL ? 0 : inset, getMeasuredHeight() - 1, getMeasuredWidth() - (LocaleController.isRTL ? inset : 0), getMeasuredHeight() - 1, dividerPaint);
             }
         }
     }
@@ -455,5 +454,59 @@ public class TextCheckCell extends FrameLayout {
         imageView.setImageResource(resId);
         imageView.setColorFilter(new PorterDuffColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN));
         imageView.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(9), color));
+    }
+
+    private int iconlessPadding = -1;
+    private boolean plainIcon;
+
+    /** Убрать иконку, поставленную setIcon (ячейку переиспользовали для пункта без иконки). */
+    public void clearIcon() {
+        if (!plainIcon || imageView == null) {
+            return;
+        }
+        plainIcon = false;
+        imageView.setVisibility(GONE);
+        padding = iconlessPadding;
+        // в конструкторе padding задан в dp
+        int margin = AndroidUtilities.dp(iconlessPadding);
+        MarginLayoutParams textParams = (MarginLayoutParams) textView.getLayoutParams();
+        MarginLayoutParams valueParams = (MarginLayoutParams) valueTextView.getLayoutParams();
+        if (LocaleController.isRTL) {
+            textParams.rightMargin = margin;
+            valueParams.rightMargin = margin;
+        } else {
+            textParams.leftMargin = margin;
+            valueParams.leftMargin = margin;
+        }
+        requestLayout();
+    }
+
+    /** Серая иконка слева, как у обычных пунктов настроек. */
+    public void setIcon(int resId) {
+        if (!plainIcon) {
+            iconlessPadding = padding;
+            plainIcon = true;
+        }
+        if (imageView == null) {
+            imageView = new RLottieImageView(getContext());
+            imageView.setScaleType(ImageView.ScaleType.CENTER);
+            addView(imageView, LayoutHelper.createFrame(24, 24, (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT) | Gravity.CENTER_VERTICAL, 21, 0, 21, 0));
+        }
+        padding = AndroidUtilities.dp(71);
+        MarginLayoutParams textParams = (MarginLayoutParams) textView.getLayoutParams();
+        MarginLayoutParams valueParams = (MarginLayoutParams) valueTextView.getLayoutParams();
+        if (LocaleController.isRTL) {
+            textParams.rightMargin = padding;
+            valueParams.rightMargin = padding;
+        } else {
+            textParams.leftMargin = padding;
+            valueParams.leftMargin = padding;
+        }
+        imageView.setVisibility(VISIBLE);
+        imageView.setImageResource(resId);
+        imageView.setPadding(0, 0, 0, 0);
+        imageView.setBackground(null);
+        imageView.setColorFilter(new PorterDuffColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteGrayIcon, resourcesProvider), PorterDuff.Mode.MULTIPLY));
+        imageView.setAlpha(isEnabled() ? 1f : 0.5f);
     }
 }

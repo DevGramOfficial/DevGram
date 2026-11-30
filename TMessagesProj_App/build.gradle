@@ -1,10 +1,13 @@
 apply plugin: 'com.android.application'
+apply plugin: 'org.telegram.build-app-plugin'
 apply plugin: 'com.google.gms.google-services'
 apply from: '../utils.gradle'
+apply from: '../tools/beta-upload.gradle'
 
 repositories {
     mavenCentral()
     google()
+    maven { url 'https://maven.aliucord.com/releases' } // DevGram: AliuHook (Xposed API поверх LSPlant)
     maven {
         url 'https://www.jitpack.io'
         content {
@@ -48,12 +51,11 @@ def readBuildProp = { String key, Object fallback ->
 }
 
 android {
-    compileSdkVersion 35
-    buildToolsVersion '35.0.0'
+    compileSdkVersion 36
+    buildToolsVersion '36.0.0'
 
     defaultConfig.applicationId = "org.devgram.messenger"
 
-    sourceSets.main.jniLibs.srcDirs = ['../TMessagesProj/jni/']
 
     lintOptions {
         disable 'MissingTranslation'
@@ -68,12 +70,26 @@ android {
         coreLibraryDesugaringEnabled true
     }
 
+    androidResources {
+        noCompress += "pack"
+        localeFilters += ["zz"]
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     def fdroid = Utils['isFdroid']()
-    def appSuffix = fdroid ? "" : ".beta"
+    // DevGram release package is the canonical ID; keep the same ID for
+    // locally built non-F-Droid variants so updates do not acquire `.beta`.
+    def appSuffix = ""
     def flavorsConfig = fdroid ? "release" : "debug"
     if (fdroid) {
         defaultConfig.applicationId = "org.forkgram.messenger"
     }
+
 
     signingConfigs {
         if (fdroid) {
@@ -114,6 +130,7 @@ android {
         }
     }
 
+
     buildTypes {
         debug {
             debuggable false
@@ -142,7 +159,7 @@ android {
             signingConfig signingConfigs.release
             applicationIdSuffix ".web"
             minifyEnabled true
-            shrinkResources false
+            shrinkResources true
             multiDexEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), '../TMessagesProj/proguard-rules.pro'
         }
@@ -151,9 +168,8 @@ android {
             debuggable false
             jniDebuggable false
             signingConfig signingConfigs.release
-            applicationIdSuffix appSuffix
             minifyEnabled true
-            shrinkResources false
+            shrinkResources true
             multiDexEnabled true
             proguardFiles getDefaultProguardFile('proguard-android.txt'), '../TMessagesProj/proguard-rules.pro'
         }
@@ -206,9 +222,14 @@ android {
             }
             buildConfigField "boolean", "BUNDLE", "true"
         }
+
         afat {
             ndk {
-                abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
+                // Только ARM: нативка (TMessagesProj CMake+Chaquopy) собирается лишь под arm.
+                // Раньше тут были x86/x86_64 — APK объявлял их поддержку, а .so под них нет →
+                // на x86_64-устройстве/эмуляторе краш «can't load native libraries x86_64».
+                // Без них x86_64-Android запускает arm-либы через ARM-трансляцию (houdini/nativebridge).
+                abiFilters "armeabi-v7a", "arm64-v8a"
             }
             sourceSets.debug {
                 manifest.srcFile '../TMessagesProj/config/debug/AndroidManifest_SDK23.xml'
@@ -301,7 +322,7 @@ android {
 
     defaultConfig {
         minSdkVersion 24 // DevGram: поднято с 21 ради Chaquopy (Python-плагины)
-        targetSdkVersion 35
+        targetSdkVersion 36
         versionName Utils['getVersionName']()
         ndkVersion "27.2.12479018"
 
@@ -309,8 +330,9 @@ android {
 
         externalNativeBuild {
             cmake {
-                version '3.10.2'
-                arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-21' // , '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+                version '3.22.1'
+                arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23' // , '-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON'
+                targets 'tmessages.49', 'twidget'
             }
         }
     }

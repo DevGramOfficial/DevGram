@@ -41,6 +41,7 @@ import androidx.annotation.NonNull;
 
 
 import org.json.JSONObject;
+import org.telegram.messenger.utils.Choreographer60FpsContent;
 import org.telegram.messenger.voip.VideoCapturerDevice;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
@@ -88,6 +89,11 @@ public class ApplicationLoader extends Application {
 
     private static PushListenerController.IPushListenerServiceProvider pushProvider;
     private static ILocationServiceProvider locationServiceProvider;
+
+    @Override
+    public android.content.res.Resources getResources() {
+        return org.telegram.messenger.devgram.icons.IconManager.resources(super.getResources());
+    }
 
     @Override
     protected void attachBaseContext(Context base) {
@@ -205,6 +211,8 @@ public class ApplicationLoader extends Application {
 
                     }
 
+                    DevGramProxyNetwork.requestCheck();
+
                     boolean isSlow = isConnectionSlow();
                     for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                         if (a != 0 && !UserConfig.getInstance(a).isClientActivated()) {
@@ -229,6 +237,8 @@ public class ApplicationLoader extends Application {
         } catch (Exception e) {
             e.printStackTrace();
         }
+
+        LiteMode.registerBatteryReceiver();
 
         try {
             PowerManager pm = (PowerManager) ApplicationLoader.applicationContext.getSystemService(Context.POWER_SERVICE);
@@ -267,6 +277,7 @@ public class ApplicationLoader extends Application {
             }
         }
 
+        DevGramConfig.updateDesignAccess();
         ApplicationLoader app = (ApplicationLoader) ApplicationLoader.applicationContext;
         app.initPushServices();
         if (BuildVars.LOGS_ENABLED) {
@@ -274,6 +285,7 @@ public class ApplicationLoader extends Application {
         }
 
         MediaController.getInstance();
+        DevGramProxyNetwork.requestCheck();
         for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) { //TODO improve account
             if (a != 0 && !UserConfig.getInstance(a).isClientActivated()) {
                 continue;
@@ -283,6 +295,8 @@ public class ApplicationLoader extends Application {
         }
 
         Utilities.globalQueue.postRunnable(ApplicationLoader::cleanupUnusedAccountDirs);
+        AndroidUtilities.runOnUIThread(() -> Utilities.globalQueue.postRunnable(
+                () -> org.telegram.utils.twidget.WidgetSandboxSession.prewarmEngine(applicationContext)), 3000);
     }
 
     private static void cleanupUnusedAccountDirs() {
@@ -339,7 +353,17 @@ public class ApplicationLoader extends Application {
 
         super.onCreate();
 
+        // The widget engine's isolated process has no files, network or accounts: none of the client starts there.
+        if (org.telegram.utils.twidget.WidgetEngineService.isEngineProcess()) {
+            return;
+        }
+
+        // AndroidUtilities must be initialized before FileLog
+        final String helloWorld = AndroidUtilities.getHelloWorld();
+        org.telegram.messenger.devgram.icons.IconManager.INSTANCE.start(super.getResources());
+
         if (BuildVars.LOGS_ENABLED) {
+            FileLog.d(helloWorld);
             FileLog.d("app start time = " + (startTime = SystemClock.elapsedRealtime()));
             try {
                 final PackageInfo info = ApplicationLoader.applicationContext.getPackageManager().getPackageInfo(ApplicationLoader.applicationContext.getPackageName(), 0);
@@ -369,19 +393,21 @@ public class ApplicationLoader extends Application {
         }
 
         DevGramConfig.loadConfig(); // DevGram: гарантируем загрузку конфига с готовым контекстом
+        // DevGram: заранее регистрируем системный канал, чтобы приложение отображалось
+        // в списке уведомлений Galaxy Wearable даже до первого входящего сообщения.
+        DevGramPluginNotifications.ensureNotificationChannel();
+        // DevGram: LSPlant при инициализации патчит функции ART — делаем это здесь, в главном потоке,
+        // до старта своих фоновых потоков (телеметрия, плагины, значки). Иначе init в globalQueue гоняется с инициализацией классов
+        // в главном потоке, и тот прыгает на недописанный трамплин (SIGSEGV, pc 0 в ClassLinker).
+        if (!DevGramPlugins.isSafeMode()) {
+            DevGramPlugins.initHooks();
+        }
         // DevGram: своя телеметрия (analytics/crashes в RTDB через REST, без Google-SDK) — ставит
         // обработчик крашей и выгружает накопленное; сбор идёт только если включены тумблеры «Google»
         DevGramTelemetry.init();
-        DevGramPluginNotifications.init();
+        DevGramAnimGuard.install(); // ловушка NPE setScaleX у анимаций с пустой целью (+ отчёт о месте создания)
         // DevGram: система плагинов (Python/Chaquopy) — грузим в фоне, чтобы не тормозить старт
         Utilities.globalQueue.postRunnable(DevGramPlugins::loadAll);
-        DevGramBadges.startSync();   // DevGram: подтягиваем значки из облака (Firebase) для всех
-        DevGramStreaks.startSync();  // DevGram: подтягиваем свои стрики (огоньки) из облака
-        DevGramStreaks.startLossWatcher(); // DevGram: следим за потерей огонька даже когда сидим в приложении
-        // DevGram: спрятать прокси из стандартного меню (миграция со старых версий) + поднять скрытый
-        AndroidUtilities.runOnUIThread(DevGramProxy::migrate, 2500);
-        // DevGram: уведомление о потерянных огоньках — с задержкой, чтобы юзеры прогрузились
-        AndroidUtilities.runOnUIThread(DevGramStreaks::checkLostStreaks, 6000);
 
         NativeLoader.initNativeLibs(ApplicationLoader.applicationContext);
 
@@ -402,16 +428,36 @@ public class ApplicationLoader extends Application {
                 }
             }
         };
+        if (BuildConfig.DEBUG_VERSION) {
+            new ANRDetector(FileLog::dumpANR);
+        }
+
         if (BuildVars.LOGS_ENABLED) {
             FileLog.d("load libs time = " + (SystemClock.elapsedRealtime() - startTime));
         }
 
         applicationHandler = new Handler(applicationContext.getMainLooper());
 
+        // DevGram: всё, что ставит таймеры через runOnUIThread, — только после applicationHandler:
+        // до него runOnUIThread молча ничего не делает (опрос значков, живой поток, огоньки, прокси)
+        DevGramPluginNotifications.init(); // опрос уведомлений каталога плагинов
+        DevGramBadges.startSync();   // значки: снимок + живой поток, пока приложение на экране
+        DevGramStreaks.startSync();  // свои стрики (огоньки) из облака
+        DevGramStreaks.startLossWatcher(); // следим за потерей огонька, пока сидим в приложении
+        // спрятать прокси из стандартного меню (миграция со старых версий) + поднять скрытый
+        AndroidUtilities.runOnUIThread(DevGramProxy::migrate, 2500);
+        // уведомление о потерянных огоньках — с задержкой, чтобы юзеры прогрузились
+        AndroidUtilities.runOnUIThread(DevGramStreaks::checkLostStreaks, 6000);
+
         AndroidUtilities.runOnUIThread(ApplicationLoader::startPushService);
 
         LauncherIconController.tryFixLauncherIconIfNeeded();
         ProxyRotationController.init();
+
+        //if (BuildConfig.DEBUG_PRIVATE_VERSION) {
+        //    Choreographer60FpsContent.getInstance().addFrameCallback(debugEverySecondChecks, 1);
+        //}
+
         // SET TFOSS USERAGENT FOR OSM SERVERS
         PackageInfo pInfo;
         String VERSIONNAME="";
@@ -423,6 +469,44 @@ public class ApplicationLoader extends Application {
         }
         org.osmdroid.config.Configuration.getInstance().setUserAgentValue("Telegram-FOSS(F-Droid) "+VERSIONNAME);
         org.osmdroid.config.Configuration.getInstance().setOsmdroidBasePath(new File(getCacheDir(),"osmdroid"));
+    }
+
+    private final Runnable debugEverySecondChecks = () -> AndroidUtilities.runOnUIThread(() -> {
+        NotificationCenter.sanitize();
+    });
+
+    private static final String LEGACY_KEEP_ALIVE_ACTION = "org.telegram.start";
+
+    private static void cancelLegacyKeepAliveAlarms(int pendingIntentFlags) {
+        try {
+            AlarmManager am = (AlarmManager) applicationContext.getSystemService(Context.ALARM_SERVICE);
+            PendingIntent keepAlive = PendingIntent.getBroadcast(applicationContext, 0, new Intent(applicationContext, AppStartReceiver.class).setAction(LEGACY_KEEP_ALIVE_ACTION), pendingIntentFlags | PendingIntent.FLAG_NO_CREATE);
+            if (keepAlive != null) {
+                am.cancel(keepAlive);
+                keepAlive.cancel();
+            }
+            PendingIntent undeliverable = PendingIntent.getBroadcast(applicationContext, 0, new Intent(applicationContext, NotificationsService.class), pendingIntentFlags | PendingIntent.FLAG_NO_CREATE);
+            if (undeliverable != null) {
+                am.cancel(undeliverable);
+                undeliverable.cancel();
+            }
+            if (pendingIntent != null) {
+                am.cancel(pendingIntent);
+                pendingIntent = null;
+            }
+        } catch (Throwable ignore) {
+        }
+    }
+
+    private static void stopPushService() {
+        if (NotificationsService.isForegroundStartPending()) {
+            NotificationsService.requestStopWhenForeground();
+            return;
+        }
+        try {
+            applicationContext.stopService(new Intent(applicationContext, NotificationsService.class));
+        } catch (Throwable ignore) {
+        }
     }
 
     public static void startPushService() {
@@ -450,56 +534,28 @@ public class ApplicationLoader extends Application {
             pendingIntentFlags = PendingIntent.FLAG_MUTABLE;
         }
         if (enabled) {
-            boolean unifiedPushActive = false;
-            try {
-                unifiedPushActive = getPushProvider() == PushListenerController.UnifiedPushListenerServiceProvider.INSTANCE
-                        && !SharedConfig.disableUnifiedPush
-                        && org.unifiedpush.android.connector.UnifiedPush.getAckDistributor(applicationContext) != null;
-            } catch (Throwable ignore) {
-            }
+            // 12.9.7: активность UnifiedPush определяется штатным методом Forkgram
+            final boolean unifiedPushActive = PushListenerController.isUnifiedPushActive();
+            cancelLegacyKeepAliveAlarms(pendingIntentFlags);
             if (unifiedPushActive) {
                 Log.d("DevGram", "UnifiedPush is active, skipping push service watchdog");
-                try {
-                    applicationContext.stopService(new Intent(applicationContext, NotificationsService.class));
-                    AlarmManager alarm = (AlarmManager) applicationContext.getSystemService(Context.ALARM_SERVICE);
-                    if (pendingIntent != null) {
-                        alarm.cancel(pendingIntent);
-                    }
-                } catch (Throwable ignore) {
-                }
+                stopPushService();
                 return;
-            }
-            // DevGram: решает тумблер «Keep-Alive Service» (как в оф. Telegram/ExteraGram).
-            // Вкл -> foreground-сервис держит соединение и фоновые загрузки (с уведомлением).
-            // Выкл -> сервиса нет (пуши через FCM/UnifiedPush, фоновая загрузка встаёт).
-            Log.d("TFOSS", "Trying to start push service every minute");
-            AlarmManager am = (AlarmManager) applicationContext.getSystemService(Context.ALARM_SERVICE);
-            Intent i = new Intent(applicationContext, NotificationsService.class);
-            try {
-            pendingIntent = PendingIntent.getBroadcast(applicationContext, 0, i, pendingIntentFlags);
-
-            am.cancel(pendingIntent);
-            am.setInexactRepeating(
-                AlarmManager.RTC_WAKEUP,
-                System.currentTimeMillis() + AlarmManager.INTERVAL_FIFTEEN_MINUTES,
-                AlarmManager.INTERVAL_FIFTEEN_MINUTES,
-                pendingIntent
-            );
-            } catch (Throwable ignore) {
-                Log.d("DevGram", "Failed to set intent");
             }
             try {
                 Log.d("TFOSS", "Starting push service...");
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    NotificationsService.onForegroundStartRequested();
                     applicationContext.startForegroundService(new Intent(applicationContext, NotificationsService.class));
                 } else {
                     applicationContext.startService(new Intent(applicationContext, NotificationsService.class));
                 }
             } catch (Throwable ignore) {
+                NotificationsService.onForegroundStartFailed();
                 Log.d("TFOSS", "Failed to start push service");
             }
         } else {
-            applicationContext.stopService(new Intent(applicationContext, NotificationsService.class));
+            stopPushService();
             try {
             PendingIntent pintent = PendingIntent.getService(applicationContext, 0, new Intent(applicationContext, NotificationsService.class), PendingIntent.FLAG_MUTABLE);
             AlarmManager alarm = (AlarmManager)applicationContext.getSystemService(Context.ALARM_SERVICE);
@@ -570,11 +626,19 @@ public class ApplicationLoader extends Application {
                             @Override
                             public void onAvailable(@NonNull Network network) {
                                 lastKnownNetworkType = -1;
+                                DevGramProxyNetwork.requestCheck();
                             }
 
                             @Override
                             public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
                                 lastKnownNetworkType = -1;
+                                DevGramProxyNetwork.requestCheck();
+                            }
+
+                            @Override
+                            public void onLost(@NonNull Network network) {
+                                lastKnownNetworkType = -1;
+                                DevGramProxyNetwork.requestCheck();
                             }
                         };
                         connectivityManager.registerDefaultNetworkCallback(networkCallback);
@@ -594,15 +658,15 @@ public class ApplicationLoader extends Application {
         HandlerThread thread = null;
         try {
             final NetworkRequest request = new NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .removeCapability(NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED)
-                    .build();
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .removeCapability(NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED)
+                .build();
             final ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onCapabilitiesChanged(@NonNull Network network, @NonNull NetworkCapabilities networkCapabilities) {
                     constrainedNetwork = network;
                     setBandwidthConstrained(!networkCapabilities.hasCapability(NET_CAPABILITY_NOT_BANDWIDTH_CONSTRAINED)
-                            || networkCapabilities.hasTransport(TRANSPORT_SATELLITE));
+                        || networkCapabilities.hasTransport(TRANSPORT_SATELLITE));
                 }
 
                 @Override
@@ -914,6 +978,7 @@ public class ApplicationLoader extends Application {
 
     public void onResume() {
         DevGramPluginNotifications.setActive(true);
+        UnifiedPushService.refreshRegistration();
     }
 
     public boolean onPause() {

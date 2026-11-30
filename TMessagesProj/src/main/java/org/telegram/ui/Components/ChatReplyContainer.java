@@ -25,10 +25,12 @@ import org.telegram.messenger.R;
 import org.telegram.ui.ActionBar.SimpleTextView;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.spoilers.SpoilerEffect;
+import java.util.HashSet;
 
 public class ChatReplyContainer extends FrameLayout {
 
     private final Theme.ResourcesProvider resourcesProvider;
+    private int textInset;
 
     public Layout[] layouts = new Layout[2];
 
@@ -46,6 +48,18 @@ public class ChatReplyContainer extends FrameLayout {
 
     public Layout current() {
         return layouts[0];
+    }
+
+    /** Дополнительный внутренний отступ текста для стеклянной iOS-плашки ответа. */
+    public void setTextInset(int inset) {
+        textInset = Math.max(0, inset);
+        for (Layout layout : layouts) {
+            layout.updateTextInset(textInset);
+        }
+    }
+
+    public int getTextInset() {
+        return textInset;
     }
 
     public void switchLayouts() {
@@ -168,6 +182,19 @@ public class ChatReplyContainer extends FrameLayout {
             updateColors();
         }
 
+        private void updateTextInset(int inset) {
+            int nameLeft = dp(52) + inset;
+            FrameLayout.LayoutParams nameParams = (FrameLayout.LayoutParams) name.getLayoutParams();
+            FrameLayout.LayoutParams objParams = (FrameLayout.LayoutParams) obj.getLayoutParams();
+            FrameLayout.LayoutParams hintParams = (FrameLayout.LayoutParams) objHint.getLayoutParams();
+            nameParams.leftMargin = nameLeft;
+            objParams.leftMargin = nameLeft;
+            hintParams.leftMargin = nameLeft;
+            name.setLayoutParams(nameParams);
+            obj.setLayoutParams(objParams);
+            objHint.setLayoutParams(hintParams);
+        }
+
         @Override
         public boolean dispatchTouchEvent(MotionEvent ev) {
             if (!active) return false;
@@ -181,6 +208,13 @@ public class ChatReplyContainer extends FrameLayout {
             obj.setTextColor(Theme.getColor(Theme.key_glass_defaultText, resourcesProvider));
             obj.setLinkTextColor(Theme.getColor(Theme.key_chat_messageLinkIn, resourcesProvider));
             objHint.setTextColor(Theme.getColor(Theme.key_glass_defaultText, resourcesProvider));
+        }
+        @Override
+        public void addColorKeys(HashSet<Integer> colors) {
+            colors.add(Theme.key_chat_replyPanelIcons);
+            colors.add(Theme.key_chat_replyPanelName);
+            colors.add(Theme.key_glass_defaultText);
+            colors.add(Theme.key_chat_messageLinkIn);
         }
     }
 

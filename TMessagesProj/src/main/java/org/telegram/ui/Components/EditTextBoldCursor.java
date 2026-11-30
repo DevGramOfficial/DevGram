@@ -17,10 +17,12 @@ import android.annotation.TargetApi;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.PorterDuff;
+import android.graphics.PorterDuffColorFilter;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
@@ -29,9 +31,11 @@ import android.graphics.Rect;
 import android.graphics.drawable.ShapeDrawable;
 import android.graphics.drawable.shapes.RectShape;
 import android.os.Build;
+import android.os.Looper;
 import android.os.SystemClock;
 
 import androidx.annotation.Keep;
+import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.graphics.ColorUtils;
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat;
@@ -47,6 +51,7 @@ import android.view.ActionMode;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewTreeObserver;
@@ -72,6 +77,30 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class EditTextBoldCursor extends EditTextEffects {
+
+    // Инлайн-калькулятор поля ввода (порт exteraGram). Создаётся лениво только когда реально
+    // нужен (перед кареткой '=' и настройка вкл) — в остальных полях = null, нулевой оверхед.
+    private org.telegram.messenger.devgram.inline.InlineMathController inlineMath;
+
+    private org.telegram.messenger.devgram.inline.InlineMathController getInlineMath() {
+        if (!org.telegram.messenger.DevGramConfig.inlineCalc) {
+            return inlineMath;   // если выключено — не создаём, но существующий отдаём (для отрисовки/скрытия)
+        }
+        if (inlineMath == null) {
+            inlineMath = new org.telegram.messenger.devgram.inline.InlineMathController(this, new org.telegram.messenger.devgram.inline.InlineMathController.Delegate() {
+                @Override
+                public int accentColor() {
+                    return Theme.getColor(Theme.key_chat_messagePanelCursor);
+                }
+
+                @Override
+                public void runProgrammatic(Runnable action) {
+                    action.run();
+                }
+            });
+        }
+        return inlineMath;
+    }
 
     private static Field mEditor;
     private static Field mShowCursorField;
@@ -137,6 +166,7 @@ public class EditTextBoldCursor extends EditTextEffects {
 
     private boolean nextSetTextAnimated;
     private boolean transformHintToHeader;
+    private boolean transformHintToHeaderOnFocus = true;
     private boolean currentDrawHintAsHeader;
     private AnimatorSet headerTransformAnimation;
     private float headerAnimationProgress;
@@ -452,6 +482,12 @@ public class EditTextBoldCursor extends EditTextEffects {
         }
     }
 
+    public void setTransformHintToHeaderOnFocus(boolean value) {
+        if (transformHintToHeaderOnFocus == value) return;
+        transformHintToHeaderOnFocus = value;
+        checkHeaderVisibility(false);
+    }
+
     public void setAllowDrawCursor(boolean value) {
         allowDrawCursor = value;
         invalidate();
@@ -466,7 +502,14 @@ public class EditTextBoldCursor extends EditTextEffects {
         cursorWidth = width;
     }
 
+    private int cursorColor;
+
+    public int getCursorColor() {
+        return cursorColor;
+    }
+
     public void setCursorColor(int color) {
+        cursorColor = color;
         if (cursorDrawable != null) {
             cursorDrawable.getPaint().setColor(color);
         }
@@ -483,6 +526,30 @@ public class EditTextBoldCursor extends EditTextEffects {
     public void setErrorLineColor(int error) {
         errorLineColor = error;
         errorPaint.setColor(errorLineColor);
+        invalidate();
+    }
+
+    public int getLineColor() {
+        return lineColor;
+    }
+
+    public int getActiveLineColor() {
+        return activeLineColor;
+    }
+
+    public int getErrorLineColor() {
+        return errorLineColor;
+    }
+
+    /** recolors the line only (setLineColors also resets the padding) */
+    public void setLineColor(int color) {
+        lineColor = color;
+        invalidate();
+    }
+
+    public void setActiveLineColor(int color) {
+        activeLineColor = color;
+        activeLinePaint.setColor(activeLineColor);
         invalidate();
     }
 
@@ -509,6 +576,18 @@ public class EditTextBoldCursor extends EditTextEffects {
             hintAlpha = hintVisible ? 1f : 0;
         }
         invalidate();
+    }
+
+    public int getHintColor() {
+        return hintColor;
+    }
+
+    public int getHeaderHintColor() {
+        return headerHintColor;
+    }
+
+    public int getHandlesColor() {
+        return mHandlesColor;
     }
 
     public void setHintColor(int value) {
@@ -581,6 +660,9 @@ public class EditTextBoldCursor extends EditTextEffects {
     @Override
     public void setText(CharSequence text, BufferType type) {
         super.setText(text, type);
+        if (inlineMath != null) {
+            inlineMath.cancel();
+        }
         checkHeaderVisibility(nextSetTextAnimated);
         nextSetTextAnimated = false;
     }
@@ -588,6 +670,16 @@ public class EditTextBoldCursor extends EditTextEffects {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        if (inlineMath != null) {
+            if (inlineMath.updateOnMeasure()) {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+            }
+            int extra = inlineMath.getExtraBottom();
+            if (extra > 0) {
+                // растим поле, чтобы «призрак»-результат (перенос/detached) поместился
+                setMeasuredDimension(getMeasuredWidth(), getMeasuredHeight() + extra);
+            }
+        }
         int currentSize = getMeasuredHeight() + (getMeasuredWidth() << 16);
         if (hintAnimatedDrawable != null) {
             hintAnimatedDrawable.setBounds(getPaddingLeft(), getPaddingTop(), getMeasuredWidth() - getPaddingRight(), getMeasuredHeight() - getPaddingBottom());
@@ -662,10 +754,14 @@ public class EditTextBoldCursor extends EditTextEffects {
             FileLog.e(e);
         }
         checkHeaderVisibility(true);
+        if (inlineMath != null) {
+            inlineMath.onFocusChanged(focused);
+        }
     }
 
     private void checkHeaderVisibility(boolean animated) {
-        boolean newHintHeader = transformHintToHeader && (isFocused() || getText().length() > 0);
+        boolean newHintHeader = transformHintToHeader
+            && (getText().length() > 0 || transformHintToHeaderOnFocus && isFocused());
         if (currentDrawHintAsHeader != newHintHeader) {
             if (headerTransformAnimation != null) {
                 headerTransformAnimation.cancel();
@@ -682,6 +778,26 @@ public class EditTextBoldCursor extends EditTextEffects {
                 headerAnimationProgress = newHintHeader ? 1.0f : 0.0f;
             }
             invalidate();
+        }
+    }
+
+    @Override
+    protected void onTextChanged(CharSequence text, int start, int lengthBefore, int lengthAfter) {
+        super.onTextChanged(text, start, lengthBefore, lengthAfter);
+        if (transformHintToHeader && !transformHintToHeaderOnFocus) {
+            checkHeaderVisibility(true);
+        }
+        org.telegram.messenger.devgram.inline.InlineMathController m = getInlineMath();
+        if (m != null) {
+            m.onTextChanged();
+        }
+    }
+
+    @Override
+    protected void onSelectionChanged(int selStart, int selEnd) {
+        super.onSelectionChanged(selStart, selEnd);
+        if (inlineMath != null) {
+            inlineMath.invalidateState();
         }
     }
 
@@ -725,8 +841,26 @@ public class EditTextBoldCursor extends EditTextEffects {
     public boolean onTouchEvent(MotionEvent event) {
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
             lastTouchX = (int) event.getX();
+            if (inlineMath != null) {
+                inlineMath.onTouchDown();
+            }
         }
         return super.onTouchEvent(event);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (inlineMath != null && inlineMath.onKeyEvent(event)) {
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public android.view.inputmethod.InputConnection onCreateInputConnection(android.view.inputmethod.EditorInfo outAttrs) {
+        android.view.inputmethod.InputConnection ic = super.onCreateInputConnection(outAttrs);
+        org.telegram.messenger.devgram.inline.InlineMathController m = getInlineMath();
+        return (m != null && ic != null) ? m.wrap(ic) : ic;
     }
 
     public void invalidateForce() {
@@ -852,6 +986,10 @@ public class EditTextBoldCursor extends EditTextEffects {
         }
 
         int topPadding = getExtendedPaddingTop();
+        // Отступы для калькулятора берём до ignoreTopCount: getTotalPaddingTop() внутри зовёт
+        // getExtendedPaddingTop() и «съел» бы разовый ноль — текст уехал бы вниз на отступ.
+        final int inlineLeft = inlineMath != null ? getTotalPaddingLeft() : 0;
+        final int inlineTop = inlineMath != null ? getTotalPaddingTop() : 0;
         scrollY = Integer.MAX_VALUE;
         try {
             if (mScrollYField != null) {
@@ -868,6 +1006,9 @@ public class EditTextBoldCursor extends EditTextEffects {
         ignoreTopCount = 1;
         ignoreBottomCount = 1;
         canvas.save();
+        if (inlineMath != null) {
+            inlineMath.clipReplacedParagraph(canvas, inlineTop);
+        }
         canvas.translate(0, topPadding);
         try {
             drawInMaim = true;
@@ -910,7 +1051,7 @@ public class EditTextBoldCursor extends EditTextEffects {
                             voffsetCursor = getTotalPaddingTop() - getExtendedPaddingTop();
                         }
                     }
-                    canvas.translate(getPaddingLeft(), getExtendedPaddingTop() + voffsetCursor);
+                    canvas.translate(getPaddingLeft() + (inlineMath != null ? inlineMath.getCursorShiftX() : 0), getExtendedPaddingTop() + voffsetCursor + (inlineMath != null ? inlineMath.getCursorShiftY() : 0));
                     Layout layout = getLayout();
                     int line = layout.getLineForOffset(getSelectionStart());
                     int lineCount = layout.getLineCount();
@@ -926,7 +1067,7 @@ public class EditTextBoldCursor extends EditTextEffects {
                     rect.top = rect.centerY() - cursorSize / 2;
                     rect.bottom = rect.top + cursorSize;
                     gradientDrawable.setBounds(rect);
-                    gradientDrawable.draw(canvas);
+                    drawCursor(canvas, gradientDrawable);
                     canvas.restore();
                 }
             } catch (Throwable exception) {
@@ -948,7 +1089,7 @@ public class EditTextBoldCursor extends EditTextEffects {
                             voffsetCursor = getTotalPaddingTop() - getExtendedPaddingTop();
                         }
                     }
-                    canvas.translate(getPaddingLeft(), getExtendedPaddingTop() + voffsetCursor);
+                    canvas.translate(getPaddingLeft() + (inlineMath != null ? inlineMath.getCursorShiftX() : 0), getExtendedPaddingTop() + voffsetCursor + (inlineMath != null ? inlineMath.getCursorShiftY() : 0));
                     Layout layout = getLayout();
                     int line = layout.getLineForOffset(getSelectionStart());
                     int lineCount = layout.getLineCount();
@@ -964,7 +1105,7 @@ public class EditTextBoldCursor extends EditTextEffects {
                     rect.top = rect.centerY() - cursorSize / 2;
                     rect.bottom = rect.top + cursorSize;
                     gradientDrawable.setBounds(rect);
-                    gradientDrawable.draw(canvas);
+                    drawCursor(canvas, gradientDrawable);
                     canvas.restore();
                     cursorDrawn = false;
                 } catch (Throwable exception) {
@@ -1043,6 +1184,14 @@ public class EditTextBoldCursor extends EditTextEffects {
             errorLayout.draw(canvas);
             canvas.restore();
         }*/
+        if (inlineMath != null) {
+            // «призрак»-результат калькулятора рисуем в тех же координатах, что и текст
+            inlineMath.draw(canvas, inlineLeft, inlineTop, getScrollY() - offsetY, getScrollY() + getMeasuredHeight() - offsetY);
+        }
+    }
+
+    protected void drawCursor(Canvas canvas, GradientDrawable drawable) {
+        drawable.draw(canvas);
     }
 
     public void setWindowView(View view) {
@@ -1065,6 +1214,10 @@ public class EditTextBoldCursor extends EditTextEffects {
     private Rect mTempRect;
 
     private int clampHorizontalPosition(final Drawable drawable, float horizontal) {
+        return clampHorizontalPosition(drawable, horizontal, true);
+    }
+
+    private int clampHorizontalPosition(final Drawable drawable, float horizontal, boolean clamp) {
         horizontal = Math.max(0.5f, horizontal - 0.5f);
         if (mTempRect == null) {
             mTempRect = new Rect();
@@ -1080,9 +1233,9 @@ public class EditTextBoldCursor extends EditTextEffects {
         float horizontalDiff = horizontal - scrollX;
         int viewClippedWidth = getWidth() - getCompoundPaddingLeft() - getCompoundPaddingRight();
         final int left;
-        if (horizontalDiff >= (viewClippedWidth - 1f)) {
+        if (clamp && horizontalDiff >= (viewClippedWidth - 1f)) {
             left = viewClippedWidth + scrollX - (drawableWidth - mTempRect.right);
-        } else if (Math.abs(horizontalDiff) <= 1f || (TextUtils.isEmpty(getText()) && (1024 * 1024 - scrollX) <= (viewClippedWidth + 1f) && horizontal <= 1f)) {
+        } else if (clamp && (Math.abs(horizontalDiff) <= 1f || (TextUtils.isEmpty(getText()) && (1024 * 1024 - scrollX) <= (viewClippedWidth + 1f) && horizontal <= 1f))) {
             left = scrollX - mTempRect.left;
         } else {
             left = (int) horizontal - mTempRect.left;
@@ -1091,7 +1244,7 @@ public class EditTextBoldCursor extends EditTextEffects {
     }
 
     private void updateCursorPosition(int top, int bottom, float horizontal) {
-        final int left = clampHorizontalPosition(gradientDrawable, horizontal);
+        final int left = clampHorizontalPosition(gradientDrawable, horizontal, inlineMath == null || !inlineMath.hasCursorShift());
         final int width = dp(cursorWidth);
         gradientDrawable.setBounds(left, top - mTempRect.top, left + width, bottom + mTempRect.bottom);
     }
@@ -1120,14 +1273,43 @@ public class EditTextBoldCursor extends EditTextEffects {
             FileLog.e(e);
         }
         attachedToWindow = getRootView();
-        Choreographer60FpsContent.getInstance().addFrameCallback(invalidateCallback, 2);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Choreographer60FpsContent.getInstance().addFrameCallback(invalidateCallback, 2);
+        }
     }
 
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        if (inlineMath != null) {
+            inlineMath.cancel();
+        }
         attachedToWindow = null;
-        Choreographer60FpsContent.getInstance().removeFrameCallback(invalidateCallback);
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Choreographer60FpsContent.getInstance().removeFrameCallback(invalidateCallback);
+        }
+    }
+
+    private static final String BLINK_CLASS = "android.widget.Editor$Blink";
+
+    @Override
+    public boolean postDelayed(Runnable action, long delayMillis) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                && action != null && delayMillis == 500
+                && BLINK_CLASS.equals(action.getClass().getName())
+                && Looper.myLooper() == Looper.getMainLooper()) {
+            Choreographer60FpsContent.getInstance().addFrameCallbackOnce(action, 2);
+            return true;
+        }
+        return super.postDelayed(action, delayMillis);
+    }
+
+    @Override
+    public boolean removeCallbacks(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            Choreographer60FpsContent.getInstance().removeFrameCallbackOnce(action);
+        }
+        return super.removeCallbacks(action);
     }
 
     BlurredBackgroundDrawableViewFactory blurredBackgroundDrawableViewFactory;
@@ -1164,7 +1346,7 @@ public class EditTextBoldCursor extends EditTextEffects {
         }
     }
 
-    private boolean shouldShowQuoteButton() {
+    public boolean shouldShowQuoteButton() {
         if (!hasSelection() || getSelectionStart() < 0 || getSelectionEnd() < 0 || getSelectionStart() == getSelectionEnd()) {
             return false;
         }
@@ -1232,23 +1414,82 @@ public class EditTextBoldCursor extends EditTextEffects {
         return null;
     }
 
+    private Drawable mTextSelectHandleLeft;
+    private Drawable mTextSelectHandleRight;
+    private Drawable mTextSelectHandle;
+    private ColorFilter mHandlesColorFilter;
+    private int mHandlesColor;
+
+    private Drawable updateHandleDrawable(Drawable d, boolean mutate) {
+        if (d != null) {
+            if (mutate) {
+                d = d.mutate();
+            }
+            if (mHandlesColorFilter != null) {
+                d.setColorFilter(mHandlesColorFilter);
+            }
+        }
+
+        return d;
+    }
+
     public void setHandlesColor(int color) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || XiaomiUtilities.isMIUI()) {
             return;
         }
-        try {
-            Drawable left = getTextSelectHandleLeft();
-            left.setColorFilter(color, PorterDuff.Mode.SRC_IN);
-            setTextSelectHandleLeft(left);
+        if (mHandlesColor != color) {
+            mHandlesColor = color;
+            mHandlesColorFilter = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
 
-            Drawable middle = getTextSelectHandle();
-            middle.setColorFilter(color, PorterDuff.Mode.SRC_IN);
-            setTextSelectHandle(middle);
+            updateHandleDrawable(mTextSelectHandleLeft, false);
+            updateHandleDrawable(mTextSelectHandleRight, false);
+            updateHandleDrawable(mTextSelectHandle, false);
+        }
+    }
 
-            Drawable right = getTextSelectHandleRight();
-            right.setColorFilter(color, PorterDuff.Mode.SRC_IN);
-            setTextSelectHandleRight(right);
-        } catch (Exception ignore) {}
+    @Nullable
+    @Override
+    public Drawable getTextSelectHandleLeft() {
+        if (mTextSelectHandleLeft == null) {
+            mTextSelectHandleLeft = updateHandleDrawable(super.getTextSelectHandleLeft(), true);
+        }
+        return mTextSelectHandleLeft;
+    }
+
+    @Nullable
+    @Override
+    public Drawable getTextSelectHandleRight() {
+        if (mTextSelectHandleRight == null) {
+            mTextSelectHandleRight = updateHandleDrawable(super.getTextSelectHandleRight(), true);
+        }
+        return mTextSelectHandleRight;
+    }
+
+    @Nullable
+    @Override
+    public Drawable getTextSelectHandle() {
+        if (mTextSelectHandle == null) {
+            mTextSelectHandle = updateHandleDrawable(super.getTextSelectHandle(), true);
+        }
+        return mTextSelectHandle;
+    }
+
+    @Override
+    public void setTextSelectHandleLeft(@NonNull Drawable drawable) {
+        mTextSelectHandleLeft = updateHandleDrawable(drawable, true);
+        super.setTextSelectHandleLeft(mTextSelectHandleLeft);
+    }
+
+    @Override
+    public void setTextSelectHandleRight(@NonNull Drawable drawable) {
+        mTextSelectHandleRight = updateHandleDrawable(drawable, true);
+        super.setTextSelectHandleRight(mTextSelectHandleRight);
+    }
+
+    @Override
+    public void setTextSelectHandle(@NonNull Drawable drawable) {
+        mTextSelectHandle = updateHandleDrawable(drawable, true);
+        super.setTextSelectHandle(mTextSelectHandle);
     }
 
     private Runnable onPremiumMenuLockClickListener;

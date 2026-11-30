@@ -119,7 +119,7 @@ public class FileLoader extends BaseController {
         }
     }
 
-    public DispatchQueue getFileLoaderQueue() {
+    public DispatchQueue2 getFileLoaderQueue() {
         return fileLoaderQueue;
     }
 
@@ -203,7 +203,7 @@ public class FileLoader extends BaseController {
 
     public final static int PRELOAD_CACHE_TYPE = 11;
 
-    private volatile static DispatchQueue fileLoaderQueue = new DispatchQueue("fileUploadQueue");
+    private volatile static DispatchQueue2 fileLoaderQueue = new DispatchQueue2("fileUploadQueue");
     private final FilePathDatabase filePathDatabase;
 
     private final LinkedList<FileUploadOperation> uploadOperationQueue = new LinkedList<>();
@@ -982,6 +982,16 @@ public class FileLoader extends BaseController {
         } else if (cacheType == ImageLoader.CACHE_TYPE_ENCRYPTED) {
             operation.setEncryptFile(true);
         }
+        // Downloads/streams also resolve their own path. Reuse the retained file
+        // instead of contacting Telegram for an already deleted attachment.
+        if (DevGramConfig.saveMedia && cacheType != ImageLoader.CACHE_TYPE_ENCRYPTED) {
+            File saved = DevGramMediaSaver.getSaved(fileName);
+            if (saved != null && (operation.totalBytesCount == 0 || saved.length() == operation.totalBytesCount)) {
+                storeDir = saved.getParentFile();
+                storeFileName = saved.getName();
+                operation.pathSaveData = null;
+            }
+        }
         operation.setPaths(currentAccount, fileName, loaderQueue, storeDir, tempDir, storeFileName);
         if (cacheType == 10) {
             operation.setIsPreloadVideoOperation(true);
@@ -1005,6 +1015,9 @@ public class FileLoader extends BaseController {
                 if (!operation.isPreloadVideoOperation() && operation.isPreloadFinished()) {
                     checkDownloadQueue(operation, operation.getQueue(), 0);
                     return;
+                }
+                if (DevGramConfig.saveMedia) {
+                    DevGramMediaSaver.onFileLoaded(currentAccount, fileName, finalFile);
                 }
                 FilePathDatabase.FileMeta fileMeta = getFileMetadataFromParent(currentAccount, parentObject);
                 if (fileMeta != null) {
@@ -1169,6 +1182,14 @@ public class FileLoader extends BaseController {
             loadOperationPathsUI.put(fileName, uiObject);
         }
         fileLoaderQueue.postRunnable(runnable);
+    }
+
+    // Holds the stream open for a player that is about to be created, so the first requests
+    // go out while the viewer is built; the player's own stream joins the same operation.
+    private static final FileLoadOperationStream pendingPlayerStream = () -> {};
+
+    public void startVideoStream(TLRPC.Document document, Object parentObject) {
+        fileLoaderQueue.postRunnable(() -> loadFileInternal(document, null, null, null, null, parentObject, null, 0, FileStreamLoadOperation.getStreamPrioriy(document), pendingPlayerStream, 0, false, 0));
     }
 
     protected FileLoadOperation loadStreamFile(final FileLoadOperationStream stream, final TLRPC.Document document, final ImageLocation location, final Object parentObject, final long offset, final boolean priority, int loadingPriority) {
@@ -1424,7 +1445,7 @@ public class FileLoader extends BaseController {
         }
         File result = null;
         if (documentId != 0) {
-            String path = getInstance(UserConfig.selectedAccount).getFileDatabase().getPath(documentId, dcId, type, useFileDatabaseQueue);
+            String path = getFileDatabase().getPath(documentId, dcId, type, useFileDatabaseQueue);
             if (path != null) {
                 result = new File(path);
             }

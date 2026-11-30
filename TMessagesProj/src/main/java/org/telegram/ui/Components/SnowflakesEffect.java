@@ -165,6 +165,7 @@ public class SnowflakesEffect {
         if (parent == null || canvas == null || !LiteMode.isEnabled(LiteMode.FLAG_CHAT_BACKGROUND)) {
             return;
         }
+        updateColors(); // cheap (cached), follows theme switches: owners never call it
 
         if (batchParticlesBuffer != null) {
             final int count = Math.min(maxCount, particles.size());
@@ -176,7 +177,7 @@ public class SnowflakesEffect {
                 final float h = particle.type == 0 ? (texSize / 2f) : (texSize / 2f * particle.scale);
                 final float tx = particle.type == 0 ? texSize : 0;
 
-                batchParticlesBuffer.setParticleColor(a, ColorUtils.setAlphaComponent(color, (int) (255 * particle.alpha)));
+                batchParticlesBuffer.setParticleColor(a, ColorUtils.setAlphaComponent(color, Utilities.clamp((int) (255 * particle.alpha), 255, 0)));
                 batchParticlesBuffer.setParticleVertexCords(a, x - h, y - h, x + h, y + h);
                 batchParticlesBuffer.setParticleTextureCords(a, tx, 0, tx + texSize, texSize);
             }

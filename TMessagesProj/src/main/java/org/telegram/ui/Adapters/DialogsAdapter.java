@@ -938,15 +938,22 @@ public class DialogsAdapter extends RecyclerListView.SelectionAdapter implements
                 } else {
                     DialogCell cell = (DialogCell) holder.itemView;
                     cell.isHiddenInCommunity = communityId != 0 && ChatObject.isHiddenInCommunity(currentAccount, dialog.id);
-                    cell.useSeparator = false; // nextDialog != null;
-                    cell.fullSeparator = false; // dialog.pinned && nextDialog != null && !nextDialog.pinned;
+                    // DevGram: тонкий разделитель между строками списка чатов — только в
+                    // iOS-режиме (как в реальном Telegram-iOS/Swiftgram), в остальных режимах
+                    // список чатов остаётся без разделителей, как было.
+                    final boolean dgIosDividers = org.telegram.messenger.DevGramConfig.getDesignMode() == org.telegram.messenger.DevGramConfig.DESIGN_MODE_IOS;
+                    cell.useSeparator = dgIosDividers && nextDialog != null;
+                    cell.fullSeparator = dgIosDividers && dialog.pinned && nextDialog != null && !nextDialog.pinned;
                     if (dialogsType == DialogsActivity.DIALOGS_TYPE_DEFAULT) {
                         if (AndroidUtilities.isTablet()) {
                             cell.setDialogSelected(dialog.id == openedDialogId);
                         }
                     }
                     cell.setChecked(selectedDialogs.contains(dialog.id), false);
-                    if (i == 1 && parentFragment != null && parentFragment.isReplyTo && parentFragment.replyMessageAuthor != 0 && dialog.top_message == 0) {
+                    if (i == 1 && parentFragment != null && parentFragment.isReplyTo && parentFragment.replyChannelDirect != 0 && dialog.top_message == 0) {
+                        MessagesController.DialogFilter filter = getCurrentFilter();
+                        cell.setCustomMessage(filter == null || filter.isDefault() ? getString(R.string.ReplyDialogChannelDirectHint) : null);
+                    } else if (i == 1 && parentFragment != null && parentFragment.isReplyTo && parentFragment.replyMessageAuthor != 0 && dialog.top_message == 0) {
                         MessagesController.DialogFilter filter = getCurrentFilter();
                         if (filter == null || filter.isDefault()) {
                             cell.setCustomMessage(DialogObject.getStatus(parentFragment.replyMessageAuthor));
@@ -1059,7 +1066,7 @@ public class DialogsAdapter extends RecyclerListView.SelectionAdapter implements
                 GraySectionCell cell = (GraySectionCell) holder.itemView;
                 if (parentFragment != null && parentFragment.isReplyTo) {
                     if (i == 0) {
-                        cell.setText(getString(R.string.ReplyDialogMessageAuthor));
+                        cell.setText(getString(parentFragment.replyChannelDirect != 0 ? R.string.ReplyDialogChannelDirect : R.string.ReplyDialogMessageAuthor));
                     } else {
                         cell.setText(getString(R.string.ReplyDialogYourChats));
                     }
@@ -1585,18 +1592,19 @@ public class DialogsAdapter extends RecyclerListView.SelectionAdapter implements
         }
 
         final MessagesController.DialogFilter filter = getCurrentFilter();
-        if ((filter == null || filter.isDefault()) && parentFragment != null && parentFragment.isReplyTo && parentFragment.replyMessageAuthor != 0) {
+        if ((filter == null || filter.isDefault()) && parentFragment != null && parentFragment.isReplyTo && (parentFragment.replyChannelDirect != 0 || parentFragment.replyMessageAuthor != 0)) {
+            final long pinnedDialogId = parentFragment.replyChannelDirect != 0 ? parentFragment.replyChannelDirect : parentFragment.replyMessageAuthor;
             itemInternals.add(new ItemInternal(VIEW_TYPE_GRAY_SECTION));
             TLRPC.Dialog foundDialog = null;
             for (int i = 0; i < array.size(); ++i) {
-                if (array.get(i).id == parentFragment.replyMessageAuthor) {
+                if (array.get(i).id == pinnedDialogId) {
                     foundDialog = array.get(i);
                     break;
                 }
             }
             if (foundDialog == null) {
                 foundDialog = new TLRPC.TL_dialog();
-                foundDialog.id = parentFragment.replyMessageAuthor;
+                foundDialog.id = pinnedDialogId;
             }
             itemInternals.add(new ItemInternal(VIEW_TYPE_DIALOG, foundDialog));
             itemInternals.add(new ItemInternal(VIEW_TYPE_GRAY_SECTION));

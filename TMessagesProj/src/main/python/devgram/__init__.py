@@ -1,5 +1,5 @@
 """
-DevGram: Python API плагинов (аналог base_plugin у exteraGram).
+DevGram: публичный Python API плагинов.
 
 Плагин — это .py-файл, который определяет класс-наследник BasePlugin.
 Загрузчик (Java: DevGramPlugins) импортирует файл, находит наследника BasePlugin,
@@ -58,9 +58,10 @@ class BasePlugin:
     author = ""
     description = ""
     icon = ""  # URL картинки-аватарки плагина (png/jpg) — показывается в списке плагинов
-    # совместимость (информационно; загрузчик может предупредить при несоответствии)
-    min_app_version = ""   # минимальная версия приложения (напр. "12.9")
-    min_sdk = ""           # минимальная версия API плагинов DevGram (напр. "2")
+    # совместимость (загрузчик ОТКАЗЫВАЕТ в установке/загрузке при несоответствии)
+    min_app_version = ""   # минимальная версия приложения (напр. "12.10")
+    min_devgram = ""       # минимальный уровень API плагинов DevGram (напр. "3")
+    min_sdk = ""           # алиас min_devgram (для обратной совместимости)
     requirements = []      # список pip-зависимостей (если движок их поддерживает)
     sdk_version = "1"
 
@@ -119,6 +120,15 @@ class BasePlugin:
         """Клик по пункту меню, добавленному этим плагином."""
         pass
 
+    def link_menu_items(self, url):
+        """Пункты, которые плагин добавляет в меню длинного тапа по ССЫЛКЕ.
+        url — ссылка, по которой открыто меню. Верните список строк-подписей."""
+        return []
+
+    def on_link_menu_click(self, label, url, dialog_id):
+        """Клик по пункту меню ссылки, добавленному этим плагином."""
+        pass
+
     # ---- клиентское API (client_utils) ----
     def toast(self, text):
         """Короткое всплывающее уведомление."""
@@ -144,20 +154,64 @@ class BasePlugin:
         """Имя чата/канала по id (или '')."""
         return _Plugins.chatName(int(cid))
 
-    def send_message(self, dialog_id, text, reply_to=0):
-        """Отправить текст в диалог. reply_to — id сообщения для ответа (0 = без ответа)."""
-        if reply_to:
+    def send_message(self, dialog_id, text, reply_to=0, entities=None):
+        """Отправить текст в диалог. reply_to — id сообщения для ответа (0 = без ответа).
+        entities — java.util.ArrayList<TLRPC.MessageEntity> (жирный текст/текстовые ссылки),
+        построенный самим плагином через jclass; см. BasePlugin.text_link_entity/bold_entity."""
+        self._plog("send_message → %s (%d симв.)" % (dialog_id, len(str(text))), "API")
+        if entities is not None:
+            _Plugins.sendMessageEntities(int(dialog_id), str(text), entities)
+        elif reply_to:
             _Plugins.sendMessageReply(int(dialog_id), str(text), int(reply_to))
         else:
             _Plugins.sendMessage(int(dialog_id), str(text))
 
+    @staticmethod
+    def new_entities_list():
+        """Пустой java.util.ArrayList под message entities для send_message/send_photo."""
+        return jclass("java.util.ArrayList")()
+
+    @staticmethod
+    def bold_entity(offset, length):
+        """TL_messageEntityBold — offset/length в UTF-16 code units (для строк без
+        суррогатных пар — эмодзи и т.п. — совпадает с обычной len())."""
+        e = jclass("org.telegram.tgnet.TLRPC$TL_messageEntityBold")()
+        e.offset, e.length = int(offset), int(length)
+        return e
+
+    @staticmethod
+    def text_link_entity(offset, length, url):
+        """TL_messageEntityTextUrl — кликабельный текст с произвольной подписью (как
+        markdown [текст](ссылка)); offset/length — см. bold_entity."""
+        e = jclass("org.telegram.tgnet.TLRPC$TL_messageEntityTextUrl")()
+        e.offset, e.length, e.url = int(offset), int(length), str(url)
+        return e
+
+    def debug_check_attachment(self, path):
+        """DEBUG: прогнать файл через те же проверки, что делает клиент перед отправкой
+        (exists/length/isInternalUri) — помогает понять причину «Вложение не
+        поддерживается», которая иначе теряется в асинхронной отправке."""
+        return str(_Plugins.debugCheckAttachment(str(path)))
+
+    def update_profile_about(self, about):
+        """Обновить био/"о себе" ТЕКУЩЕГО аккаунта (тот же запрос, что штатный экран
+        изменения био). Не создаёт отдельного экрана выбора аккаунта — работает с тем,
+        что сейчас выбран в приложении (UserConfig.selectedAccount)."""
+        self._plog("update_profile_about", "API")
+        _Plugins.updateProfileAbout(str(about))
+
     # ---- богатая отправка (client_utils) ----
-    def send_photo(self, dialog_id, path, caption=""):
-        """Отправить фото из файла (path — абсолютный путь)."""
-        _Plugins.sendPhoto(int(dialog_id), str(path), str(caption))
+    def send_photo(self, dialog_id, path, caption="", entities=None):
+        """Отправить фото из файла (path — абсолютный путь). entities — см. send_message."""
+        self._plog("send_photo → %s" % dialog_id, "API")
+        if entities is not None:
+            _Plugins.sendPhotoEntities(int(dialog_id), str(path), str(caption), entities)
+        else:
+            _Plugins.sendPhoto(int(dialog_id), str(path), str(caption))
 
     def send_file(self, dialog_id, path, caption=""):
         """Отправить файл (видео/аудио/документ — тип определяется автоматически)."""
+        self._plog("send_file → %s" % dialog_id, "API")
         _Plugins.sendFile(int(dialog_id), str(path), str(caption))
 
     # алиасы под привычные имена
@@ -172,12 +226,17 @@ class BasePlugin:
 
     def edit_message(self, dialog_id, message_id, text):
         """Отредактировать текст своего сообщения."""
+        self._plog("edit_message → %s/%s" % (dialog_id, message_id), "API")
         _Plugins.editMessageText(int(dialog_id), int(message_id), str(text))
 
     def send_request(self, request, callback=None):
         """Отправить сырой TL-запрос (request — Java-объект TLObject, строится через tl()).
         callback(response, error_text) зовётся при ответе. Возвращает токен запроса."""
-        return _Plugins.sendRequest(request, callback)
+        try:
+            self._plog("send_request %s" % request.getClass().getSimpleName(), "REQUEST")
+        except Exception:
+            self._plog("send_request", "REQUEST")
+        return _Plugins.sendRequestForPlugin(str(self.id), request, callback)
 
     @staticmethod
     def tl(class_name):
@@ -228,22 +287,37 @@ class BasePlugin:
     # ---- потоки (android_utils) ----
     def run_on_ui(self, fn, delay=0):
         """Выполнить функцию на UI-потоке (delay — задержка в мс)."""
-        _Plugins.runOnUi(fn, int(delay))
+        _Plugins.runOnUiForPlugin(str(self.id), fn, int(delay))
 
     def run_on_queue(self, fn):
         """Выполнить функцию в фоновой очереди (не блокирует UI)."""
-        _Plugins.runOnQueue(fn)
+        _Plugins.runOnQueueForPlugin(str(self.id), fn)
 
     # ---- реализация Java-интерфейсов из Python (class-proxy для интерфейсов) ----
-    @staticmethod
-    def implement(interface, **methods):
+    def implement(self_or_interface=None, interface=None, **methods):
         """Создать Java-объект, реализующий интерфейс(ы), методами на Python.
         interface — Java-класс (jclass) или кортеж классов; methods — {имя_метода: функция(self, *args)}.
         Пример: l = self.implement(jclass('android.view.View$OnClickListener'), onClick=lambda s,v: ...).
-        Покрывает слушатели/делегаты (OnClickListener, RequestDelegate, NotificationCenterDelegate)."""
+        Покрывает слушатели/делегаты (OnClickListener, RequestDelegate, NotificationCenterDelegate).
+        Старый вызов BasePlugin.implement(interface, ...) также поддерживается, но без
+        привязки watchdog к конкретному экземпляру плагина."""
         from java import dynamic_proxy
-        ifaces = interface if isinstance(interface, tuple) else (interface,)
-        proxy_cls = type("DevGramProxy", (dynamic_proxy(*ifaces),), dict(methods))
+        plugin = self_or_interface if isinstance(self_or_interface, BasePlugin) else None
+        target_interface = interface if plugin is not None or self_or_interface is None else self_or_interface
+        ifaces = target_interface if isinstance(target_interface, tuple) else (target_interface,)
+        wrapped = {}
+        for name, callback in methods.items():
+            def watched(*args, _callback=callback, **kwargs):
+                if plugin is None:
+                    return _callback(*args, **kwargs)
+                token = _Plugins.pluginExecutionStarted(str(plugin.id), str(plugin.name),
+                                                         str(getattr(plugin, "_filename", "")))
+                try:
+                    return _callback(*args, **kwargs)
+                finally:
+                    _Plugins.pluginExecutionFinished(token)
+            wrapped[name] = watched
+        proxy_cls = type("DevGramProxy", (dynamic_proxy(*ifaces),), wrapped)
         return proxy_cls()
 
     def on_click(self, fn):
@@ -295,8 +369,8 @@ class BasePlugin:
         """
         try:
             names = self._override_names(logic)
-            return _Plugins.subclass(
-                str(base_class_name), logic,
+            return _Plugins.subclassForPlugin(
+                str(self.id), str(base_class_name), logic,
                 self._alist(list(names)),
                 self._alist(arg_types),
                 self._alist(args),
@@ -326,6 +400,82 @@ class BasePlugin:
         """Прочитать текст из буфера обмена."""
         return _Plugins.getClipboard()
 
+    def open_dialog(self, dialog_id):
+        """Open a Telegram user, group, channel or secret dialog by dialog ID."""
+        return bool(_Plugins.openDialog(int(dialog_id)))
+
+    def new_canvas(self, bitmap):
+        """Create an android.graphics.Canvas for the given Bitmap.
+
+        Use this instead of calling jclass('android.graphics.Canvas')(bitmap) directly:
+        constructing Canvas from Python can hit an Android hidden-API restriction
+        (NoSuchMethodError: Canvas.<init>(J)V) where Chaquopy resolves the internal
+        native-pointer constructor instead of the public Canvas(Bitmap) one. This calls
+        `new Canvas(bitmap)` from compiled Java instead, which has no such ambiguity."""
+        return _Plugins.newCanvas(bitmap)
+
+    def new_file_output_stream(self, path):
+        """Create a java.io.FileOutputStream for the given path (str).
+
+        Use this instead of calling jclass('java.io.FileOutputStream')(path) directly:
+        FileOutputStream has a hidden package-private constructor
+        FileOutputStream(FileDescriptor, boolean), and Chaquopy can resolve THAT one
+        instead of the public FileOutputStream(String) one, raising NoSuchMethodError.
+        This calls `new FileOutputStream(path)` from compiled Java instead, which has
+        no such ambiguity."""
+        return _Plugins.newFileOutputStream(str(path))
+
+    def paint_color(self, paint, color):
+        """Set an ARGB int color on an android.graphics.Paint.
+
+        Use this instead of paint.setColor(color) directly: Paint has both
+        setColor(int) and setColor(long) overloads (the long one added in API 26
+        for wide-gamut colors). Calling through Chaquopy with a plain Python int
+        can resolve to the long overload, which misinterprets the value as a
+        packed color and throws IllegalArgumentException: Invalid ID: N. This
+        calls Paint.setColor(int) from compiled Java, which has no such ambiguity."""
+        _Plugins.paintSetColor(paint, color)
+
+    def canvas_draw_rect(self, canvas, left, top, right, bottom, paint):
+        """canvas.drawRect(left, top, right, bottom, paint), routed through compiled Java.
+
+        Most Canvas draw methods (drawRect, drawCircle, drawBitmap, drawText, ...) are
+        actually declared on a hidden superclass (BaseCanvas) on modern Android. Calling
+        them from compiled Java resolves fine (the compiler links the call directly), but
+        calling canvas.drawRect(...) from Python through Chaquopy resolves the method by
+        reflection on its declaring class and hits Android's hidden-API restriction there.
+        Use these canvas_draw_*/canvas_save/canvas_restore/canvas_clip_path helpers instead
+        of calling Canvas methods directly from plugin code."""
+        _Plugins.canvasDrawRect(canvas, float(left), float(top), float(right), float(bottom), paint)
+
+    def canvas_draw_round_rect(self, canvas, rect, rx, ry, paint):
+        """canvas.drawRoundRect(rect, rx, ry, paint). See canvas_draw_rect for why this exists."""
+        _Plugins.canvasDrawRoundRect(canvas, rect, float(rx), float(ry), paint)
+
+    def canvas_draw_circle(self, canvas, cx, cy, radius, paint):
+        """canvas.drawCircle(cx, cy, radius, paint). See canvas_draw_rect for why this exists."""
+        _Plugins.canvasDrawCircle(canvas, float(cx), float(cy), float(radius), paint)
+
+    def canvas_draw_bitmap(self, canvas, bitmap, left, top, paint):
+        """canvas.drawBitmap(bitmap, left, top, paint). See canvas_draw_rect for why this exists."""
+        _Plugins.canvasDrawBitmap(canvas, bitmap, float(left), float(top), paint)
+
+    def canvas_draw_text(self, canvas, text, x, y, paint):
+        """canvas.drawText(text, x, y, paint). See canvas_draw_rect for why this exists."""
+        _Plugins.canvasDrawText(canvas, text, float(x), float(y), paint)
+
+    def canvas_clip_path(self, canvas, path):
+        """canvas.clipPath(path). See canvas_draw_rect for why this exists."""
+        _Plugins.canvasClipPath(canvas, path)
+
+    def canvas_save(self, canvas):
+        """canvas.save(). See canvas_draw_rect for why this exists."""
+        _Plugins.canvasSave(canvas)
+
+    def canvas_restore(self, canvas):
+        """canvas.restore(). See canvas_draw_rect for why this exists."""
+        _Plugins.canvasRestore(canvas)
+
     # ---- file_utils (файлы в личной папке плагина) ----
     def read_file(self, name):
         """Прочитать файл из личной папки плагина (или '')."""
@@ -335,19 +485,30 @@ class BasePlugin:
         """Записать файл в личную папку плагина."""
         _Plugins.writeData(self.id, str(name), str(content))
 
+    def plugin_files_dir(self):
+        """Абсолютный путь к личной папке плагина на внешнем хранилище приложения.
+
+        Используйте эту папку (не tempfile/системный temp) для файлов, которые затем
+        отправляются через send_photo/send_file: tempfile.mkstemp() создаёт файл во
+        внутреннем кэше приложения (/data/data/<package>/...), а Android-клиент
+        блокирует отправку любого файла с таким путём как «неподдерживаемое вложение»
+        (защита от отправки внутренних файлов приложения). Эта папка — снаружи, под
+        защиту не попадает."""
+        return str(_Plugins.pluginFilesDirPath(self.id))
+
     # ---- диалоги / bulletins ----
     def bulletin(self, text, kind="info", duration=2750, button=None, callback=None):
         """Показать Telegram-плашку. kind: info/success/error."""
-        _Plugins.bulletin(str(kind), str(text), int(duration),
-                          None if button is None else str(button), callback)
+        _Plugins.bulletinForPlugin(str(self.id), str(kind), str(text), int(duration),
+                                   None if button is None else str(button), callback)
 
     def alert(self, title, message="", positive="OK", on_positive=None,
               negative=None, on_negative=None, neutral=None, on_neutral=None):
         """Показать диалог с кнопками и callback-функциями."""
-        _Plugins.alert(str(title), str(message),
-                       None if positive is None else str(positive), on_positive,
-                       None if negative is None else str(negative), on_negative,
-                       None if neutral is None else str(neutral), on_neutral)
+        _Plugins.alertForPlugin(str(self.id), str(title), str(message),
+                                None if positive is None else str(positive), on_positive,
+                                None if negative is None else str(negative), on_negative,
+                                None if neutral is None else str(neutral), on_neutral)
 
     # ---- UI: страница настроек плагина ----
     def settings(self):
@@ -371,6 +532,28 @@ class BasePlugin:
 
     def unregister_pills(self):
         _Plugins.unregisterPills(str(self.id))
+
+    def register_panel_tab(self, title, build_view, on_action=None, icon_path=None):
+        """Register a custom tab next to Emoji/GIF/Stickers in the message input panel.
+        build_view(context, dialog_id) is called each time the tab is shown/selected and
+        must return a live android.view.View (build a fresh one, don't cache — that's how
+        the tab stays up to date, e.g. showing the currently playing track). dialog_id is
+        the chat the panel is currently attached to.
+        on_action(anchor_view, dialog_id), if given, wires a ready-made button in the same
+        corner of the panel next to the built-in tab buttons — no
+        core changes needed for this, it's a generic slot. If you want your own button(s)
+        inside the tab instead (any position, any look), just add them in build_view and
+        skip on_action entirely.
+        icon_path, if given (an absolute path, e.g. from self.asset_path('icon.png')), makes
+        the tab show that icon instead of the title text — same behaviour as the built-in
+        Emoji/GIF/Stickers icon tabs. Re-registering (e.g. every on_load()) is normal and
+        cheap — the icon/title/callbacks simply get replaced, nothing needs to be undone
+        first for this to "persist" across app restarts."""
+        _Plugins.registerPanelTab(str(self.id), str(title), build_view, on_action,
+                                   None if not icon_path else str(icon_path))
+
+    def unregister_panel_tab(self):
+        _Plugins.unregisterPanelTab(str(self.id))
 
     def asset_path(self, name):
         """Absolute path to an asset bundled under assets/ in a .dgplugin package."""
@@ -399,18 +582,68 @@ class BasePlugin:
         """Клик по кнопке-настройке (type='button')."""
         pass
 
-    # ---- Xposed-хуки Java-методов (hook_utils) ----
-    def hook(self, class_name, method_name, *param_types):
-        """Хукнуть Java-метод/конструктор. Реализуй before_hook / after_hook.
+    # ---- Xposed-хуки Java-методов (AliuHook/LSPlant) ----
+    def hook(self, class_name, method_name, *param_types, before=None, after=None, replace=None, priority=0):
+        """Хукнуть Java-метод/конструктор ЛЮБОГО класса (профиль, чаты, настройки — везде).
         param_types — типы аргументов: 'int','long','boolean','java.lang.String' и т.п.
-        method_name='<init>' — конструктор. Возвращает True при успехе."""
-        # Chaquopy не конвертирует python-list в java.util.List — собираем ArrayList явно
+        method_name='<init>' — конструктор.
+
+        Два режима:
+        • Per-hook колбэки: hook(cls, m, ...types, before=fn, after=fn, replace=fn, priority=0)
+          — своя функция на ЭТОТ хук. fn(frame): frame.args/thisObject/getResult/setResult/method.
+          replace=fn — ПОЛНАЯ подмена метода (оригинал не вызывается, вернёшь результат из fn).
+        • Глобальный: hook(cls, m, ...types) без колбэков — сработают self.before_hook/after_hook.
+        Возвращает True при успехе."""
         pts = jclass("java.util.ArrayList")()
         for t in param_types:
             pts.add(str(t))
+        self._plog("hook %s.%s" % (class_name, method_name), "HOOK")
+        if before is not None or after is not None or replace is not None:
+            return _Plugins.hookCb(self.id, str(class_name), str(method_name), pts,
+                                   before, after, replace, int(priority))
         return _Plugins.hook(self.id, str(class_name), str(method_name), pts)
 
     add_hook = hook
+
+    def hook_all(self, class_name, method_name, before=None, after=None, replace=None, priority=0):
+        """Хукнуть ВСЕ перегрузки метода (или все конструкторы, method_name='<init>')
+        со своими колбэками. Возвращает число установленных хуков."""
+        self._plog("hook_all %s.%s" % (class_name, method_name), "HOOK")
+        return _Plugins.hookAllCb(self.id, str(class_name), str(method_name),
+                                  before, after, replace, int(priority))
+
+    def deoptimize(self, class_name, method_name, *param_types):
+        """Деоптимизировать метод — чтобы инлайненные call-сайты пошли через него
+        (полезно перед хуком «неуловимого» метода). Возвращает True при успехе."""
+        pts = jclass("java.util.ArrayList")()
+        for t in param_types:
+            pts.add(str(t))
+        return _Plugins.deoptimize(str(class_name), str(method_name), pts)
+
+    def invoke_original(self, frame):
+        """Вызвать ОРИГИНАЛ метода в обход хуков — обычно внутри before/replace-колбэка,
+        чтобы условно выполнить оригинал или доработать его результат. Возвращает результат."""
+        return _Plugins.invokeOriginal(frame)
+
+    def unhook_all(self):
+        """Снять ВСЕ хуки, установленные этим плагином."""
+        _Plugins.unhookPlugin(self.id)
+        return True
+
+    def make_class_inheritable(self, class_name):
+        """Сделать final-класс наследуемым (для подклассов/dynamic_proxy из плагина)."""
+        return _Plugins.makeClassInheritable(str(class_name))
+
+    def allocate_instance(self, class_name):
+        """Создать экземпляр класса БЕЗ вызова конструктора."""
+        return _Plugins.allocateInstance(str(class_name))
+
+    def is_hooked(self, class_name, method_name, *param_types):
+        """Захукан ли сейчас этот метод."""
+        pts = jclass("java.util.ArrayList")()
+        for t in param_types:
+            pts.add(str(t))
+        return _Plugins.isMethodHooked(str(class_name), str(method_name), pts)
 
     def add_on_send_message_hook(self):
         return True
@@ -545,4 +778,14 @@ class BasePlugin:
 
     # ---- утилиты ----
     def log(self, msg):
+        """Записать в системный лог И в «Логи плагинов» (виден в приложении)."""
         _FileLog.d("[DevGramPlugin:%s] %s" % (self.id, msg))
+        self._plog(msg, "INFO")
+
+    def _plog(self, msg, level="API"):
+        """Строка в общий журнал плагинов с тегом этого плагина (экран «Логи плагинов»)."""
+        try:
+            import devgram_plugins as _dp
+            _dp._log(str(msg), level, self.id)
+        except Exception:
+            pass

@@ -28,13 +28,11 @@ import android.graphics.Color;
 import android.graphics.ColorFilter;
 import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
-import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.PorterDuffXfermode;
-import android.graphics.RecordingCanvas;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
@@ -84,7 +82,9 @@ import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.LinearSmoothScroller;
-import androidx.recyclerview.widget.LinearSmoothScrollerCustom;
+
+import org.telegram.ui.Components.blur3.utils.Blur3Utils;
+import org.telegram.ui.recyclerview.LinearSmoothScrollerCustom;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.recyclerview.widget.SimpleItemAnimator;
 import androidx.viewpager.widget.PagerAdapter;
@@ -94,6 +94,7 @@ import org.telegram.messenger.AccountInstance;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.CompoundEmoji;
+import org.telegram.messenger.DevGramPlugins;
 import org.telegram.messenger.DocumentObject;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.EmojiData;
@@ -137,10 +138,7 @@ import org.telegram.ui.Components.ListView.RecyclerListViewWithOverlayDraw;
 import org.telegram.ui.Components.Premium.PremiumButtonView;
 import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory;
 import org.telegram.ui.Components.blur3.DownscaleScrollableNoiseSuppressor;
-import org.telegram.ui.Components.blur3.ViewGroupPartRenderer;
 import org.telegram.ui.Components.blur3.capture.IBlur3Capture;
-import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
-import org.telegram.ui.Components.blur3.drawable.color.BlurredBackgroundColorProviderThemed;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
 import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor;
 import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceRenderNode;
@@ -153,7 +151,7 @@ import org.telegram.ui.Components.emojiview.FoundStickerPacksHeaderCell;
 import org.telegram.ui.Components.inset.InAppKeyboardInsetView;
 import org.telegram.ui.ContentPreviewViewer;
 import org.telegram.ui.StickersActivity;
-import org.telegram.ui.Stories.recorder.ButtonWithCounterView;
+import org.telegram.utils.glass.GlassEngine;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -194,6 +192,11 @@ public class EmojiView extends FrameLayout implements
     private final static int TAB_EMOJI = 0;
     private final static int TAB_GIFS = 1;
     private final static int TAB_STICKERS = 2;
+    // DevGram: вкладка плагина в этой же панели (Эмодзи/GIF/Стикеры/<плагин>) — общий механизм,
+    // любой плагин может зарегистрировать свою через BasePlugin.register_panel_tab (см.
+    // DevGramPlugins.registerPanelTab). Один тип на все такие вкладки, конкретный плагин несёт
+    // Tab.pluginId (могут быть несколько зарегистрированных вкладок от разных плагинов сразу).
+    private final static int TAB_PLUGIN = 3;
 
     public int emojiCacheType = AnimatedEmojiDrawable.CACHE_TYPE_KEYBOARD;
 
@@ -210,9 +213,21 @@ public class EmojiView extends FrameLayout implements
     private ImageView backspaceButton;
     private ImageView stickerSettingsButton;
     private ImageView searchButton;
+    private ImageView pluginActionButton;
+    // DevGram: позиция сейчас открытой вкладки плагина (currentTabs), -1 если открыта не
+    // плагинская вкладка — используется, чтобы кнопка-смайлик снизу чата (которая сейчас
+    // показывает иконку плагина) при повторном тапе открывала панель СРАЗУ на этой вкладке,
+    // а не на Эмодзи/GIF/Стикеры по обычной логике onOpen().
+    private int devgramActivePluginPosition = -1;
+    // DevGram: id последней ВЫБРАННОЙ вкладки плагина — статик (глобальный), чтобы иконка
+    // на кнопке-смайлике переживала смену чата. Инстанс-поле devgramActivePluginPosition и
+    // EnterView.devgramPluginTabIcon пересоздаются на каждый чат и теряли состояние; это —
+    // единый источник правды «какая вкладка плагина активна» между всеми EmojiView/EnterView.
+    public static String devgramLastPluginTabId = null;
     private AnimatorSet bottomTabContainerAnimation;
     private AnimatorSet backspaceButtonAnimation;
     private AnimatorSet stickersButtonAnimation;
+    private AnimatorSet pluginActionButtonAnimation;
     private float lastBottomScrollDy;
 
     private EmojiTabsStrip emojiTabs;
@@ -297,6 +312,9 @@ public class EmojiView extends FrameLayout implements
                 currentTabs.add(allTabs.get(i));
             }  if (allTabs.get(i).type == TAB_STICKERS && allowStickers) {
                 currentTabs.add(allTabs.get(i));
+            } if (allTabs.get(i).type == TAB_PLUGIN) {
+                // DevGram: вкладки плагинов не завязаны на allowEmoji/Stickers/Gifs — показываем всегда.
+                currentTabs.add(allTabs.get(i));
             }
         }
         if (typeTabs != null) {
@@ -308,6 +326,81 @@ public class EmojiView extends FrameLayout implements
             if (typeTabs != null) {
                 typeTabs.setViewPager(pager);
             }
+        }
+    }
+
+    // DevGram: перестроить живое содержимое вкладки плагина (см. TAB_PLUGIN) — зовём Python
+    // заново, чтобы получить свежий View, вместо того чтобы держать один статичный экземпляр.
+    private void refreshPluginTab(Tab tab) {
+        if (tab == null || tab.pluginId == null || !(tab.view instanceof FrameLayout)) {
+            return;
+        }
+        FrameLayout container = (FrameLayout) tab.view;
+        View content = DevGramPlugins.buildPanelTabView(tab.pluginId, container.getContext(), delegate != null ? delegate.getDialogId() : 0);
+        container.removeAllViews();
+        if (content != null) {
+            container.addView(content, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        }
+    }
+
+    private Tab createDevGramPluginTab(String pluginTabId) {
+        Tab tab = new Tab();
+        tab.type = TAB_PLUGIN;
+        tab.pluginId = pluginTabId;
+        tab.title = DevGramPlugins.panelTabTitle(pluginTabId);
+        tab.icon = DevGramPlugins.buildPanelTabIcon(pluginTabId, getContext());
+        FrameLayout container = new FrameLayout(getContext());
+        View content = DevGramPlugins.buildPanelTabView(pluginTabId, getContext(),
+                delegate != null ? delegate.getDialogId() : 0);
+        if (content != null) {
+            container.addView(content, LayoutHelper.createFrame(
+                    LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
+        }
+        tab.view = container;
+        return tab;
+    }
+
+    /** Убирает живые View выключенного плагина, чтобы они не удерживали Python-слушатели. */
+    private void rebuildDevGramPluginTabs() {
+        if (allTabs == null || currentTabs == null) return;
+        int oldPosition = pager == null ? 0 : pager.getCurrentItem();
+        String selectedPluginId = null;
+        if (oldPosition >= 0 && oldPosition < currentTabs.size()) {
+            Tab selected = currentTabs.get(oldPosition);
+            if (selected.type == TAB_PLUGIN) selectedPluginId = selected.pluginId;
+        }
+        for (int i = allTabs.size() - 1; i >= 0; i--) {
+            Tab tab = allTabs.get(i);
+            if (tab.type == TAB_PLUGIN) {
+                if (tab.view instanceof ViewGroup) ((ViewGroup) tab.view).removeAllViews();
+                allTabs.remove(i);
+            }
+        }
+        for (int i = currentTabs.size() - 1; i >= 0; i--) {
+            if (currentTabs.get(i).type == TAB_PLUGIN) currentTabs.remove(i);
+        }
+        for (String pluginTabId : DevGramPlugins.panelTabPluginIds()) {
+            Tab tab = createDevGramPluginTab(pluginTabId);
+            allTabs.add(tab);
+            currentTabs.add(tab);
+        }
+        if (pager != null) {
+            pager.setAdapter(null);
+            pager.setAdapter(emojiPagerAdapter);
+            if (typeTabs != null) typeTabs.setViewPager(pager);
+            int target = Math.min(oldPosition, Math.max(0, currentTabs.size() - 1));
+            if (selectedPluginId != null) {
+                target = 0;
+                for (int i = 0; i < currentTabs.size(); i++) {
+                    Tab tab = currentTabs.get(i);
+                    if (tab.type == TAB_PLUGIN && selectedPluginId.equals(tab.pluginId)) {
+                        target = i;
+                        break;
+                    }
+                }
+                if (target == 0 && delegate != null) delegate.onPluginTabIconChanged(null);
+            }
+            pager.setCurrentItem(target, false);
         }
     }
 
@@ -526,6 +619,12 @@ public class EmojiView extends FrameLayout implements
 
         default long getDialogId() {
             return 0;
+        }
+
+        // DevGram: зовётся при выборе/уходе с вкладки плагина, у которой задан Tab.icon —
+        // icon != null, пока эта вкладка открыта (кнопка-смайлик внизу чата может подменить
+        // на неё свою иконку), icon == null при уходе на любую другую вкладку/закрытии панели.
+        default void onPluginTabIconChanged(Drawable icon) {
         }
 
         default int getThreadId() {
@@ -1562,6 +1661,8 @@ public class EmojiView extends FrameLayout implements
     private final BlurredBackgroundSourceColor blurredBackgroundSourceColor;
     private final BlurredBackgroundDrawableViewFactory blurredBackgroundDrawableFactory;
 
+    private final GlassEngine glassEngine = new GlassEngine();
+
     public EmojiView(BaseFragment fragment, boolean needAnimatedEmoji, boolean needStickers, boolean needGif, final Context context, boolean needSearch, final TLRPC.ChatFull chatFull, ViewGroup parentView, boolean shouldDrawBackground, Theme.ResourcesProvider resourcesProvider, boolean frozenAtStart, boolean glassDesign) {
         super(context);
         this.shouldDrawBackground = shouldDrawBackground;
@@ -1650,15 +1751,8 @@ public class EmojiView extends FrameLayout implements
             MediaDataController.getInstance(currentAccount).checkFeaturedEmoji();
             animatedEmojiTextColorFilter = new PorterDuffColorFilter(getThemedColor(Theme.key_featuredStickers_addButton), PorterDuff.Mode.SRC_IN);
         }
-        emojiGridView = new EmojiGridView(context) {
-            @Override
-            public boolean onInterceptTouchEvent(MotionEvent event) {
-                if (ignorePagerScroll) {
-                    return false;
-                }
-                return super.onInterceptTouchEvent(event);
-            }
-        };
+        emojiGridView = new EmojiGridView(context);
+        glassEngine.addScrolledView(emojiGridView);
         DefaultItemAnimator emojiItemAnimator = new DefaultItemAnimator();
         emojiItemAnimator.setAddDelay(0);
         emojiItemAnimator.setAddDuration(220);
@@ -1821,7 +1915,6 @@ public class EmojiView extends FrameLayout implements
                 updateEmojiTabsPosition();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && scrollableViewNoiseSuppressor != null) {
                     scrollableViewNoiseSuppressor.onScrolled(dx, dy);
-                    invalidateBlurCaptures();
                 }
                 super.onScrolled(recyclerView, dx, dy);
 
@@ -2043,6 +2136,7 @@ public class EmojiView extends FrameLayout implements
                         super.requestLayout();
                     }
                 };
+                glassEngine.addScrolledView(gifGridView);
                 gifGridView.setClipToPadding(false);
                 gifGridView.setLayoutManager(gifLayoutManager = new GifLayoutManager(context));
                 gifGridView.addItemDecoration(new RecyclerView.ItemDecoration() {
@@ -2066,7 +2160,6 @@ public class EmojiView extends FrameLayout implements
                     }
                 });
                 gifGridView.setPadding(0, searchFieldHeight, 0, AndroidUtilities.dp(44) + bottomInset);
-                gifGridView.setOverScrollMode(RecyclerListView.OVER_SCROLL_NEVER);
                 ((SimpleItemAnimator) gifGridView.getItemAnimator()).setSupportsChangeAnimations(false);
                 gifGridView.setAdapter(gifAdapter = new GifAdapter(context, true));
                 gifSearchAdapter = new GifAdapter(context);
@@ -2076,7 +2169,6 @@ public class EmojiView extends FrameLayout implements
                         super.onScrolled(recyclerView, dx, dy);
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && scrollableViewNoiseSuppressor != null) {
                             scrollableViewNoiseSuppressor.onScrolled(dx, dy);
-                            invalidateBlurCaptures();
                         }
                     }
                 });
@@ -2258,7 +2350,6 @@ public class EmojiView extends FrameLayout implements
                     super.onScrolled(dx, dy);
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && scrollableViewNoiseSuppressor != null) {
                         scrollableViewNoiseSuppressor.onScrolled(dx, dy);
-                        invalidateBlurCaptures();
                     }
                     if (stickersTabContainer != null) {
                         stickersTab.setUnderlineHeight(stickersGridView.canScrollVertically(-1) ? AndroidUtilities.getShadowHeight() : 0);
@@ -2274,7 +2365,14 @@ public class EmojiView extends FrameLayout implements
                         }
                     }
                 }
+
+                @Override
+                protected void dispatchDraw(Canvas canvas) {
+                    super.dispatchDraw(canvas);
+                    glassEngine.invalidate();
+                }
             };
+            glassEngine.addScrolledView(stickersGridView);
             stickersGridView.setLayoutManager(stickersLayoutManager = new GridLayoutManager(context, 5) {
                 @Override
                 public void smoothScrollToPosition(RecyclerView recyclerView, RecyclerView.State state, int position) {
@@ -2333,6 +2431,14 @@ public class EmojiView extends FrameLayout implements
             stickersTabHolder.type = TAB_STICKERS;
             stickersTabHolder.view = stickersContainer;
             allTabs.add(stickersTabHolder);
+
+            // DevGram: вкладки, зарегистрированные плагинами (BasePlugin.register_panel_tab) —
+            // содержимое строится в момент показа/выбора вкладки (см. refreshPluginTab), тут
+            // только создаём контейнер и пробуем наполнить его сразу для первой вкладки.
+            for (String pluginTabId : DevGramPlugins.panelTabPluginIds()) {
+                allTabs.add(createDevGramPluginTab(pluginTabId));
+            }
+
             stickersSearchGridAdapter = new StickersSearchGridAdapter(context);
             stickersGridView.setAdapter(stickersGridAdapter = new StickersGridAdapter(context));
             stickersGridView.setOnTouchListener((v, event) -> ContentPreviewViewer.getInstance().onTouch(event, stickersGridView, EmojiView.this.getMeasuredHeight(), stickersOnItemClickListener, contentPreviewViewerDelegate, resourcesProvider));
@@ -2626,6 +2732,8 @@ public class EmojiView extends FrameLayout implements
                 super.setCurrentItem(item, smoothScroll);
             }
         };
+        glassEngine.addScrolledView(pager);
+        pager.setOverScrollMode(OVER_SCROLL_NEVER);
         pager.setAdapter(emojiPagerAdapter = new EmojiPagesAdapter());
 
         backspaceButton = new ImageView(context) {
@@ -2697,6 +2805,32 @@ public class EmojiView extends FrameLayout implements
                 });
             }
 
+            // DevGram: кнопка-действие вкладки плагина (TAB_PLUGIN) — тот же угол, что у
+            // stickerSettingsButton/backspaceButton (они не показываются одновременно с ней,
+            // т.к. те живут только на своих вкладках), просто общий механизм, а не что-то
+            // конкретно про DevWave — какая именно кнопка нажата, решает Python плагина.
+            pluginActionButton = new ImageView(context);
+            pluginActionButton.setImageResource(R.drawable.ic_send);
+            pluginActionButton.setColorFilter(new PorterDuffColorFilter(glassDesign ? getGlassIconColor(0.6f) : getThemedColor(Theme.key_chat_emojiPanelBackspace), PorterDuff.Mode.MULTIPLY));
+            pluginActionButton.setScaleType(ImageView.ScaleType.CENTER);
+            pluginActionButton.setFocusable(true);
+            pluginActionButton.setVisibility(View.GONE);
+            ScaleStateListAnimator.apply(pluginActionButton);
+            bottomTabContainer.addView(pluginActionButton, LayoutHelper.createFrame(48, 48, Gravity.BOTTOM | Gravity.RIGHT, 2, 0, 2, 0));
+            pluginActionButton.setOnClickListener(v -> {
+                if (pager == null) {
+                    return;
+                }
+                int pos = pager.getCurrentItem();
+                if (pos < 0 || pos >= currentTabs.size()) {
+                    return;
+                }
+                Tab t = currentTabs.get(pos);
+                if (t.type == TAB_PLUGIN && t.pluginId != null) {
+                    DevGramPlugins.panelTabActionClick(t.pluginId, pluginActionButton, delegate != null ? delegate.getDialogId() : 0);
+                }
+            });
+
             typeTabs = new PagerSlidingTabStrip(context, resourcesProvider);
             typeTabs.setViewPager(pager);
             typeTabs.setShouldExpand(false);
@@ -2746,6 +2880,27 @@ public class EmojiView extends FrameLayout implements
                     saveNewPage();
                     showBackspaceButton(position == 0, true);
                     showStickerSettingsButton(position == 2 && (shouldDrawBackground || shouldDrawStickerSettings), true);
+                    boolean onPluginTab = position >= 0 && position < currentTabs.size() && currentTabs.get(position).type == TAB_PLUGIN;
+                    if (onPluginTab) {
+                        // DevGram: перестраиваем содержимое вкладки плагина при каждом выборе,
+                        // чтобы плагин мог показать актуальное состояние (например, трек,
+                        // который сейчас играет), а не то, что было на момент создания панели.
+                        Tab pluginTab = currentTabs.get(position);
+                        refreshPluginTab(pluginTab);
+                        showPluginActionButton(DevGramPlugins.panelTabHasAction(pluginTab.pluginId), true);
+                        devgramActivePluginPosition = position;
+                        devgramLastPluginTabId = pluginTab.pluginId;
+                        if (delegate != null) {
+                            delegate.onPluginTabIconChanged(pluginTab.icon);
+                        }
+                    } else {
+                        showPluginActionButton(false, true);
+                        devgramActivePluginPosition = -1;
+                        devgramLastPluginTabId = null;
+                        if (delegate != null) {
+                            delegate.onPluginTabIconChanged(null);
+                        }
+                    }
                     if (delegate.isSearchOpened()) {
                         if (position == 0) {
                             if (emojiSearchField != null) {
@@ -2847,57 +3002,35 @@ public class EmojiView extends FrameLayout implements
 
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            scrollableViewNoiseSuppressor = new DownscaleScrollableNoiseSuppressor();
             blurredBackgroundSourceRenderNode = new BlurredBackgroundSourceRenderNode(null);
+            blurredBackgroundSourceRenderNode.setUnderSource(blurredBackgroundSourceColor);
+            blurredBackgroundSourceRenderNode.setScrollableNoiseSuppressor(scrollableViewNoiseSuppressor, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
+
             blurredBackgroundDrawableFactory = new BlurredBackgroundDrawableViewFactory(blurredBackgroundSourceRenderNode);
             blurredBackgroundDrawableFactory.setLiquidGlassEffectAllowed(LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS));
+            blurredBackgroundDrawableFactory.setOutset(LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS) ? dp(8) : dp(48));
+            blurredBackgroundDrawableFactory.setGlassEngine(glassEngine);
 
-            scrollableViewNoiseSuppressor = new DownscaleScrollableNoiseSuppressor();
+            // glassEngine.addAdditionalInvalidationCondition(() -> !scrollableViewNoiseSuppressor.hasDisplayLists(DownscaleScrollableNoiseSuppressor.DRAW_GLASS));
         } else {
             blurredBackgroundSourceRenderNode = null;
             blurredBackgroundDrawableFactory = new BlurredBackgroundDrawableViewFactory(blurredBackgroundSourceColor);
+            blurredBackgroundDrawableFactory.setGlassEngine(glassEngine);
 
             scrollableViewNoiseSuppressor = null;
         }
 
-        ViewPositionWatcher viewPositionWatcher = new ViewPositionWatcher(this);
-        if (typeTabs != null) {
-            viewPositionWatcher.subscribe(typeTabs, this, (v, p) -> invalidateBlurCaptures());
-        }
-
-        blurredBackgroundDrawableFactory.setSourceRootView(viewPositionWatcher, this);
-
-        final IBlur3Capture[] blurCaptures = new IBlur3Capture[3];
-        if (emojiGridView != null) {
-            emojiGridView.addEdgeEffectListener(() -> emojiGridView.postOnAnimation(this::invalidateBlurCaptures));
-            blurCaptures[0] = new ViewGroupPartRenderer(emojiGridView, this, emojiGridView::drawChild);
-        }
-        if (gifGridView != null) {
-            gifGridView.addEdgeEffectListener(() -> gifGridView.postOnAnimation(this::invalidateBlurCaptures));
-            blurCaptures[1] = new ViewGroupPartRenderer(gifGridView, this, gifGridView::drawChild);
-        }
-        if (stickersGridView != null) {
-            stickersGridView.addEdgeEffectListener(() -> stickersGridView.postOnAnimation(this::invalidateBlurCaptures));
-            blurCaptures[2] = new ViewGroupPartRenderer(stickersGridView, this, (canvas, child, drawingTime) -> {
-                if (child instanceof RecyclerListViewWithOverlayDraw.OverlayView) {
-                    RecyclerListViewWithOverlayDraw.OverlayView overlayView = (RecyclerListViewWithOverlayDraw.OverlayView) child;
-                    canvas.save();
-                    canvas.translate(child.getX(), child.getY());
-                    overlayView.preDraw(stickersGridView, canvas);
-                    canvas.restore();
-                }
-
-                return stickersGridView.drawChild(canvas, child, drawingTime);
-            });
-        }
         blurCaptureMethod = (canvas, position) -> {
-            for (IBlur3Capture capture : blurCaptures) {
-                if (capture != null) {
-                    capture.capture(canvas, position);
-                }
-            }
+            Blur3Utils.captureRelativeParent(emojiGridView, canvas, position, emojiGridView, EmojiView.this);
+            Blur3Utils.captureRelativeParent(gifGridView, canvas, position, gifGridView, EmojiView.this);
+            Blur3Utils.captureRelativeParent(stickersGridView, canvas, position, stickersGridView, EmojiView.this);
         };
 
         setBlurredBackgroundDrawableFactory(blurredBackgroundDrawableFactory);
+
+        glassEngine.setRoot(this);
+        glassEngine.setGlassInvalidationListener(this::invalidateBlurCaptures);
     }
 
     private boolean mForceHideBackspaceButton;
@@ -3005,6 +3138,10 @@ public class EmojiView extends FrameLayout implements
 
         @Override
         public boolean onInterceptTouchEvent(MotionEvent event) {
+            if (ignorePagerScroll) {
+                return false;
+            }
+
             boolean result = ContentPreviewViewer.getInstance().onInterceptTouchEvent(event, this, 0, contentPreviewViewerDelegate, resourcesProvider);
             return super.onInterceptTouchEvent(event) || result;
         }
@@ -3152,6 +3289,7 @@ public class EmojiView extends FrameLayout implements
         @Override
         protected void dispatchDraw(Canvas canvas) {
             super.dispatchDraw(canvas);
+            glassEngine.invalidate();
 
             if (lastChildCount != getChildCount()) {
                 updateEmojiDrawables();
@@ -3237,6 +3375,7 @@ public class EmojiView extends FrameLayout implements
                     drawable.draw(canvas, time, w, h, 1f);
                 }
                 canvas.restore();
+                invalidate();
             }
 
             for (int i = 0; i < lineDrawablesTmp.size(); i++) {
@@ -3249,6 +3388,117 @@ public class EmojiView extends FrameLayout implements
                 }
             }
             lineDrawablesTmp.clear();
+        }
+
+        @Override
+        protected void captureChildren(Canvas canvas, RectF positionRect, long drawingTime) {
+            super.captureChildren(canvas, positionRect, drawingTime);
+
+            canvas.save();
+            canvas.clipRect(positionRect);
+
+            if (lastChildCount != getChildCount()) {
+                updateEmojiDrawables();
+                lastChildCount = getChildCount();
+            }
+
+            for (int i = 0; i < viewsGroupedByLines.size(); i++) {
+                ArrayList<ImageViewEmoji> arrayList = viewsGroupedByLines.valueAt(i);
+                arrayList.clear();
+                unusedArrays.add(arrayList);
+            }
+            viewsGroupedByLines.clear();
+            final boolean animatedExpandIn = animateExpandStartTime > 0 && (SystemClock.elapsedRealtime() - animateExpandStartTime) < animateExpandDuration();
+            final boolean drawButton = animatedExpandIn && animateExpandFromButton != null && animateExpandFromPosition >= 0;
+            if (animatedEmojiDrawables != null && emojiGridView != null) {
+                for (int i = 0; i < emojiGridView.getChildCount(); ++i) {
+                    View child = emojiGridView.getChildAt(i);
+                    if (child instanceof ImageViewEmoji) {
+                        int top = child.getTop() + (int) child.getTranslationY();
+                        ArrayList<ImageViewEmoji> arrayList = viewsGroupedByLines.get(top);
+                        if (arrayList == null) {
+                            if (!unusedArrays.isEmpty()) {
+                                arrayList = unusedArrays.remove(unusedArrays.size() - 1);
+                            } else {
+                                arrayList = new ArrayList<>();
+                            }
+                            viewsGroupedByLines.put(top, arrayList);
+                        }
+                        arrayList.add((ImageViewEmoji) child);
+                    }
+                    if (drawButton && child != null) {
+                        int position = getChildAdapterPosition(child);
+                        if (position == animateExpandFromPosition - 1) {
+                            float t = CubicBezierInterpolator.EASE_OUT.getInterpolation(MathUtils.clamp((SystemClock.elapsedRealtime() - animateExpandStartTime) / 140f, 0, 1));
+                            if (t < 1) {
+                                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !canvas.quickReject(child.getLeft(), child.getTop(), child.getRight(), child.getBottom())) {
+                                    canvas.saveLayerAlpha(child.getLeft(), child.getTop(), child.getRight(), child.getBottom(), (int) (255 * (1f - t)), Canvas.ALL_SAVE_FLAG);
+                                    canvas.translate(child.getLeft(), child.getTop());
+                                    final float scale = .5f + .5f * (1f - t);
+                                    canvas.scale(scale, scale, child.getWidth() / 2f, child.getHeight() / 2f);
+                                    animateExpandFromButton.draw(canvas);
+                                    canvas.restore();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            lineDrawablesTmp.clear();
+            lineDrawablesTmp.addAll(lineDrawables);
+            lineDrawables.clear();
+
+            long time = System.currentTimeMillis();
+            for (int i = 0; i < viewsGroupedByLines.size(); i++) {
+                ArrayList<ImageViewEmoji> arrayList = viewsGroupedByLines.valueAt(i);
+                ImageViewEmoji firstView = arrayList.get(0);
+                int position = firstView.position;
+                DrawingInBackgroundLine drawable = null;
+                for (int k = 0; k < lineDrawablesTmp.size(); k++) {
+                    if (lineDrawablesTmp.get(k).position == position) {
+                        drawable = lineDrawablesTmp.get(k);
+                        lineDrawablesTmp.remove(k);
+                        break;
+                    }
+                }
+                if (drawable == null) {
+                    if (!unusedLineDrawables.isEmpty()) {
+                        drawable = unusedLineDrawables.remove(unusedLineDrawables.size() - 1);
+                    } else {
+                        drawable = new DrawingInBackgroundLine();
+                    }
+                    drawable.position = position;
+                    drawable.onAttachToWindow();
+                }
+                lineDrawables.add(drawable);
+                drawable.imageViewEmojis = arrayList;
+                canvas.save();
+                canvas.translate(firstView.getLeft(), firstView.getY() + firstView.getPaddingTop());
+                drawable.startOffset = firstView.getLeft();
+                int w = getMeasuredWidth() - firstView.getLeft() * 2;
+                int h = firstView.getMeasuredHeight() - firstView.getPaddingBottom();
+                if (w > 0 && h > 0) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !canvas.quickReject(0, 0, w, h)) {
+                        drawable.draw(canvas, time, w, h, 1f);
+                    }
+                }
+                canvas.restore();
+                invalidate();
+            }
+
+            for (int i = 0; i < lineDrawablesTmp.size(); i++) {
+                if (unusedLineDrawables.size() < 3) {
+                    unusedLineDrawables.add(lineDrawablesTmp.get(i));
+                    lineDrawablesTmp.get(i).imageViewEmojis = null;
+                    lineDrawablesTmp.get(i).reset();
+                } else {
+                    lineDrawablesTmp.get(i).onDetachFromWindow();
+                }
+            }
+            lineDrawablesTmp.clear();
+
+            canvas.restore();
         }
 
         @Override
@@ -4450,7 +4700,7 @@ public class EmojiView extends FrameLayout implements
             }
             final float bottomTabMainTranslation = -y;
             final float bottomTabAdditionalTranslation = lerp(
-                AndroidUtilities.dp(needEmojiSearch ? 45 : 50), -bottomInset,
+                AndroidUtilities.dp(50), -bottomInset,
                 bottomTabVisibility.getFloatValue());
 
             bottomTabContainer.setTranslationY(bottomTabMainTranslation + bottomTabAdditionalTranslation);
@@ -4503,37 +4753,30 @@ public class EmojiView extends FrameLayout implements
 
     @Override
     protected void dispatchDraw(@NonNull Canvas canvas) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && blurredBackgroundSourceRenderNode != null && scrollableViewNoiseSuppressor != null) {
-            invalidateBlurCaptures();
-
-            final RecordingCanvas c = blurredBackgroundSourceRenderNode.beginRecording(getMeasuredWidth(), getMeasuredHeight());
-            c.drawColor(getThemedColor(Theme.key_windowBackgroundWhite));
-            if (SharedConfig.chatBlurEnabled()) {
-                scrollableViewNoiseSuppressor.draw(c, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
-            }
-            blurredBackgroundSourceRenderNode.endRecording();
-        }
-
         updateBottomTabContainerPosition();
         super.dispatchDraw(canvas);
     }
 
-    private void invalidateBlurCaptures() {
+    private void invalidateBlurCaptures(int flags) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && scrollableViewNoiseSuppressor != null) {
-            ViewPositionWatcher.computeRectInParent(typeTabs, this, blurredRectF);
-            blurredRectF.inset(
-                LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS) ? 0 : -dp(48),
-                LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS) ? 0 : -dp(48)
-            );
-            blurredRectF.right = getMeasuredWidth();
-            blurredRectF.bottom = Math.min(blurredRectF.bottom, getMeasuredHeight());
+            // без typeTabs (или если он не в иерархии) прямоугольник раньше оставался прошлым
+            // и каждый кадр расширялся ещё на 48dp — размытие росло и съедало память
+            View tabs = typeTabs != null ? typeTabs : bottomTabContainer;
+            if (tabs != null && ViewPositionWatcher.computeRectInParent(tabs, this, blurredRectF)) {
+                blurredRectF.inset(
+                    LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS) ? 0 : -dp(48),
+                    LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS) ? 0 : -dp(48)
+                );
+                blurredRectF.right = getMeasuredWidth();
+                blurredRectF.bottom = Math.min(blurredRectF.bottom, getMeasuredHeight());
+            } else {
+                blurredRectF.setEmpty();
+            }
 
-            scrollableViewNoiseSuppressor.setupRenderNodes(blurredRectList, 1);
+            scrollableViewNoiseSuppressor.setupRenderNodes(blurredRectList, blurredRectF.isEmpty() ? 0 : 1);
             scrollableViewNoiseSuppressor.invalidateResultRenderNodes(blurCaptureMethod, getWidth(), getHeight());
         }
     }
-
-    private final Paint navbarFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private final GradientDrawable fadeDrawable = new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP, null);
     private int lastFadeColor;
@@ -5133,6 +5376,47 @@ public class EmojiView extends FrameLayout implements
         }
     }
 
+    // DevGram: та же анимация, что у showStickerSettingsButton — общий угол панели, просто
+    // для вкладки плагина вместо настроек стикеров.
+    private void showPluginActionButton(boolean show, boolean animated) {
+        if (pluginActionButton == null) {
+            return;
+        }
+        if (show && pluginActionButton.getTag() == null || !show && pluginActionButton.getTag() != null) {
+            return;
+        }
+        if (pluginActionButtonAnimation != null) {
+            pluginActionButtonAnimation.cancel();
+            pluginActionButtonAnimation = null;
+        }
+        pluginActionButton.setTag(show ? null : 1);
+        if (animated) {
+            if (show) {
+                pluginActionButton.setVisibility(VISIBLE);
+            }
+            pluginActionButtonAnimation = new AnimatorSet();
+            pluginActionButtonAnimation.playTogether(ObjectAnimator.ofFloat(pluginActionButton, View.ALPHA, show ? 1.0f : 0.0f),
+                    ObjectAnimator.ofFloat(pluginActionButton, View.SCALE_X, show ? 1.0f : 0.0f),
+                    ObjectAnimator.ofFloat(pluginActionButton, View.SCALE_Y, show ? 1.0f : 0.0f));
+            pluginActionButtonAnimation.setDuration(200);
+            pluginActionButtonAnimation.setInterpolator(CubicBezierInterpolator.EASE_OUT);
+            pluginActionButtonAnimation.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (!show) {
+                        pluginActionButton.setVisibility(INVISIBLE);
+                    }
+                }
+            });
+            pluginActionButtonAnimation.start();
+        } else {
+            pluginActionButton.setAlpha(show ? 1.0f : 0.0f);
+            pluginActionButton.setScaleX(show ? 1.0f : 0.0f);
+            pluginActionButton.setScaleY(show ? 1.0f : 0.0f);
+            pluginActionButton.setVisibility(show ? VISIBLE : INVISIBLE);
+        }
+    }
+
     private long shownBottomTabAfterClick;
 
     private final BoolAnimator bottomTabVisibility = new BoolAnimator(0,
@@ -5525,6 +5809,7 @@ public class EmojiView extends FrameLayout implements
     public void switchToGifRecent() {
         showBackspaceButton(false, false);
         showStickerSettingsButton(false, false);
+        showPluginActionButton(false, false);
         pager.setCurrentItem(1, false);
     }
 
@@ -6084,6 +6369,37 @@ public class EmojiView extends FrameLayout implements
         forseMultiwindowLayout = value;
     }
 
+    // DevGram: открыть панель сразу на той вкладке плагина, что была активна в прошлый раз
+    // (см. devgramActivePluginPosition) — обычный onOpen() ничего не знает про вкладки
+    // плагинов и всегда уводит на Эмодзи/GIF/Стикеры. Возвращает false, если открывать
+    // нечего (вкладка плагина сейчас не активна) — тогда вызывающий код сам зовёт onOpen().
+    public boolean openDevgramPluginTab() {
+        if (pager == null || currentTabs == null) {
+            return false;
+        }
+        int pos = devgramActivePluginPosition;
+        // В свежем EmojiView (новый чат) плагинская вкладка ещё не выбиралась, поэтому
+        // devgramActivePluginPosition = -1 — ищем её позицию по глобальному id последней
+        // выбранной вкладки плагина, чтобы тап по иконке всё равно открыл именно её.
+        if (pos < 0 || pos >= currentTabs.size() || currentTabs.get(pos).type != TAB_PLUGIN) {
+            pos = -1;
+            if (devgramLastPluginTabId != null) {
+                for (int i = 0; i < currentTabs.size(); i++) {
+                    Tab t = currentTabs.get(i);
+                    if (t.type == TAB_PLUGIN && devgramLastPluginTabId.equals(t.pluginId)) {
+                        pos = i;
+                        break;
+                    }
+                }
+            }
+        }
+        if (pos < 0 || pos >= currentTabs.size() || currentTabs.get(pos).type != TAB_PLUGIN) {
+            return false;
+        }
+        pager.setCurrentItem(pos, false);
+        return true;
+    }
+
     public void onOpen(boolean forceEmoji, boolean groupEmojiHintWasVisible) {
         if (currentPage != 0 && stickersBanned) {
             currentPage = 0;
@@ -6094,6 +6410,7 @@ public class EmojiView extends FrameLayout implements
         if (currentPage == 0 || forceEmoji || currentTabs.size() == 1) {
             showBackspaceButton(true, false);
             showStickerSettingsButton(false, false);
+            showPluginActionButton(false, false);
             if (pager.getCurrentItem() != 0) {
                 pager.setCurrentItem(0, !forceEmoji);
             }
@@ -6115,6 +6432,7 @@ public class EmojiView extends FrameLayout implements
         } else if (currentPage == 1) {
             showBackspaceButton(false, false);
             showStickerSettingsButton(shouldDrawBackground || shouldDrawStickerSettings, false);
+            showPluginActionButton(false, false);
             if (pager.getCurrentItem() != 2) {
                 pager.setCurrentItem(2, false);
             }
@@ -6133,6 +6451,7 @@ public class EmojiView extends FrameLayout implements
         } else if (currentPage == 2) {
             showBackspaceButton(false, false);
             showStickerSettingsButton(false, false);
+            showPluginActionButton(false, false);
             if (pager.getCurrentItem() != 1) {
                 pager.setCurrentItem(1, false);
             }
@@ -6146,19 +6465,32 @@ public class EmojiView extends FrameLayout implements
         showBottomTab(true, true);
     }
 
+    private NotificationCenter.ObserversGroup observersGroup;
+
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
-        NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.emojiLoaded);
-        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.newEmojiSuggestionsAvailable);
-        NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.groupPackUpdated);
+
+        if (observersGroup != null) {
+            observersGroup.removeAllObservers();
+            observersGroup = null;
+        }
+
+        observersGroup = NotificationCenter.getInstance(currentAccount)
+            .createWeakObserversGroup(this)
+            .addGlobal(NotificationCenter.emojiLoaded)
+            .addGlobal(NotificationCenter.pluginPanelTabsChanged) // DevGram: вкладки плагинов в панели
+            .add(NotificationCenter.newEmojiSuggestionsAvailable)
+            .add(NotificationCenter.groupPackUpdated);
+
         if (stickersGridAdapter != null) {
-            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.stickersDidLoad);
-            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.recentDocumentsDidLoad);
-            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.featuredStickersDidLoad);
-            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.archivedStickersDidLoad);
-            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.groupStickersDidLoad);
-            NotificationCenter.getInstance(currentAccount).addObserver(this, NotificationCenter.currentUserPremiumStatusChanged);
+            observersGroup
+                .add(NotificationCenter.stickersDidLoad)
+                .add(NotificationCenter.recentDocumentsDidLoad)
+                .add(NotificationCenter.featuredStickersDidLoad)
+                .add(NotificationCenter.archivedStickersDidLoad)
+                .add(NotificationCenter.groupStickersDidLoad)
+                .add(NotificationCenter.currentUserPremiumStatusChanged);
             AndroidUtilities.runOnUIThread(() -> {
                 updateStickerTabs(false);
                 reloadStickersAdapter();
@@ -6200,16 +6532,9 @@ public class EmojiView extends FrameLayout implements
     }
 
     public void onDestroy() {
-        NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.emojiLoaded);
-        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.newEmojiSuggestionsAvailable);
-        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.stickersDidLoad);
-        NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.groupPackUpdated);
-        if (stickersGridAdapter != null) {
-            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.recentDocumentsDidLoad);
-            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.featuredStickersDidLoad);
-            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.archivedStickersDidLoad);
-            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.groupStickersDidLoad);
-            NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.currentUserPremiumStatusChanged);
+        if (observersGroup != null) {
+            observersGroup.removeAllObservers();
+            observersGroup = null;
         }
     }
 
@@ -6438,7 +6763,9 @@ public class EmojiView extends FrameLayout implements
     @SuppressWarnings("unchecked")
     @Override
     public void didReceivedNotification(int id, int account, Object... args) {
-        if (id == NotificationCenter.stickersDidLoad) {
+        if (id == NotificationCenter.pluginPanelTabsChanged) {
+            rebuildDevGramPluginTabs();
+        } else if (id == NotificationCenter.stickersDidLoad) {
             if ((Integer) args[0] == MediaDataController.TYPE_IMAGE) {
                 if (stickersGridAdapter != null) {
                     updateStickerTabs((Boolean) args[1]);
@@ -8591,8 +8918,11 @@ public class EmojiView extends FrameLayout implements
         }
 
         public Drawable getPageIconDrawable(int position) {
+            // DevGram: вкладка плагина всегда текстом (пользователь явно попросил вернуть
+            // подпись вместо значка) — Tab.icon, если задан, используется в другом месте:
+            // подменяет иконку самой кнопки-смайлика снизу чата, когда эта вкладка открыта
+            // (см. onPageSelected → delegate.onPluginTabIconChanged).
             return null;
-//            return tabIcons[position];
         }
 
         public CharSequence getPageTitle(int position) {
@@ -8603,6 +8933,9 @@ public class EmojiView extends FrameLayout implements
                     return getString(R.string.AccDescrGIFs);
                 case 2:
                     return getString(R.string.AccDescrStickers);
+            }
+            if (position >= 0 && position < currentTabs.size() && currentTabs.get(position).type == TAB_PLUGIN) {
+                return currentTabs.get(position).title;
             }
             return null;
         }
@@ -10190,6 +10523,10 @@ public class EmojiView extends FrameLayout implements
     private class Tab {
         int type;
         View view;
+        // DevGram: только для type == TAB_PLUGIN.
+        String title;
+        String pluginId;
+        Drawable icon; // если плагин задал свою иконку — вкладка рисуется как значок, без текста
     }
 
     private boolean frozen;

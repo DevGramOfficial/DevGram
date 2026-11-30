@@ -70,9 +70,11 @@ public:
     void init(uint32_t version, int32_t layer, int32_t apiId, std::string deviceModel, std::string systemVersion, std::string appVersion, std::string langCode, std::string systemLangCode, std::string configPath, std::string logPath, std::string regId, std::string cFingerprint, std::string installerId, std::string packageId, int32_t timezoneOffset, int64_t userId, bool userPremium, bool isPaused, bool enablePushConnection, bool hasNetwork, int32_t networkType, int32_t performanceClass);
     void setProxySettings(std::string address, uint16_t port, std::string username, std::string password, std::string secret);
     void setWebSocketConfig(bool value, std::string userDomain, std::vector<std::string> pool);
-    std::string getWebSocketDomainForDc(uint32_t datacenterId);
-    void markWebSocketDomainResult(uint32_t datacenterId, std::string domain, bool success);
+    std::string getWebSocketDomainForDc(uint32_t datacenterId, bool isMedia);
+    bool webSocketMediaDirectDash1Available(uint32_t datacenterId);
+    void markWebSocketDomainResult(uint32_t datacenterId, bool isMedia, std::string domain, bool dash1, bool success);
     bool isWebSocketSuppressed();
+    void resetWebSocketHealth();
     void setLangCode(std::string langCode);
     void setRegId(std::string regId);
     void setSystemLangCode(std::string langCode);
@@ -89,7 +91,7 @@ public:
     void reconnect(int32_t datacentrId, int32_t connectionType);
     void failNotRunningRequest(int32_t token);
     void receivedIntegrityCheckClassic(int32_t requestToken, std::string nonce, std::string token);
-    void receivedCaptchaResult(int32_t requestTokensCount, int32_t* requestTokens, std::string token);
+    void receivedCaptchaResult(int32_t requestToken, int32_t generation, std::string token);
     void moveToDatacenter(uint32_t datacenterId);
 
 private:
@@ -108,7 +110,7 @@ private:
     void requestSaltsForDatacenter(Datacenter *datacenter, bool media, bool useTempConnection);
     void clearRequestsForDatacenter(Datacenter *datacenter, HandshakeType type);
     void registerForInternalPushUpdates();
-    void processRequestQueue(uint32_t connectionType, uint32_t datacenterId);
+    void processRequestQueue(uint32_t connectionType, uint32_t datacenterId, Connection *connectedDownload = nullptr);
     void authorizeOnMovingDatacenter();
     void authorizedOnMovingDatacenter();
     Datacenter *getDatacenterWithId(uint32_t datacenterId);
@@ -130,6 +132,7 @@ private:
     void attachConnection(ConnectionSocket *connection);
     void detachConnection(ConnectionSocket *connection);
     TLObject *TLdeserialize(TLObject *request, uint32_t bytes, NativeByteBuffer *data);
+    TLObject *TLdeserializeInternal(TLObject *request, uint32_t bytes, NativeByteBuffer *data);
     TLObject *getRequestWithMessageId(int64_t messageId);
     void onDatacenterHandshakeComplete(Datacenter *datacenter, HandshakeType type, int32_t timeDiff);
     void onDatacenterExportAuthorizationComplete(Datacenter *datacenter);
@@ -188,6 +191,7 @@ private:
     std::map<int32_t, int32_t> guidsByRequests;
     std::map<int64_t, int64_t> resendRequests;
     Datacenter *deserializingDatacenter;
+    uint32_t deserializeDepth = 0;
 
     std::string proxyUser = "";
     std::string proxyPassword = "";
@@ -200,6 +204,10 @@ private:
     std::map<std::string, int64_t> webSocketDomainCooldownUntil;
     std::map<std::string, int32_t> webSocketDomainStrikes;
     std::map<uint32_t, std::string> webSocketDcDomain;
+    std::map<uint32_t, int64_t> webSocketDirectCooldownUntil;
+    std::map<uint32_t, int32_t> webSocketDirectStrikes;
+    std::map<uint32_t, int64_t> webSocketDirectDash1Cooldown;
+    std::map<uint32_t, int32_t> webSocketDirectDash1Strikes;
     uint32_t webSocketRotation = 0;
     int32_t webSocketConsecutiveFailures = 0;
     int64_t webSocketSuppressedUntil = 0;

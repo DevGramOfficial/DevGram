@@ -10,6 +10,7 @@ import android.view.Gravity;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 
+import org.telegram.messenger.DevGramLocale;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.LocaleController;
@@ -75,19 +76,82 @@ public class WeatherPill extends BasePill implements NotificationCenter.Notifica
     public boolean onPillLongClicked() {
         final BaseFragment fragment = LaunchActivity.getSafeLastFragment();
         if (fragment == null) return false;
-        ItemOptions.makeOptions(fragment, this)
-                .add(R.drawable.msg_retry, "Обновить", () -> onUpdateData(true))
-                .add(R.drawable.msg_settings, "Настройки", () -> fragment.presentFragment(new PillStackPreferencesActivity()))
+        final String curCity = org.telegram.ui.Stories.recorder.Weather.getManualCity();
+        final boolean hasCity = !android.text.TextUtils.isEmpty(curCity);
+        ItemOptions options = ItemOptions.makeOptions(fragment, this)
+                .add(R.drawable.msg_retry, DevGramLocale.text("Обновить"), () -> onUpdateData(true))
+                .add(R.drawable.msg_map, hasCity ? DevGramLocale.text("Город: ") + curCity : DevGramLocale.text("Выбрать город"), () -> showCitySearch(fragment));
+        if (hasCity) {
+            options.add(R.drawable.msg_location, DevGramLocale.text("Обратно по геолокации"), () -> {
+                PillStackConfig.resetWeatherLocationPromptAttempted();
+                org.telegram.ui.Stories.recorder.Weather.clearManualCity();
+                onUpdateData(true);
+            });
+        }
+        options.add(R.drawable.msg_settings, DevGramLocale.text("Настройки"), () -> fragment.presentFragment(new PillStackPreferencesActivity()))
                 .setDrawScrim(false)
                 .setDimAlpha(0)
                 .show();
         return true;
     }
 
+    // DevGram: экран поиска города (полноэкранный фрагмент — клавиатура в ActionBar работает
+    // стабильно на всех прошивках, в отличие от BottomSheet).
+    private void showCitySearch(BaseFragment fragment) {
+        fragment.presentFragment(new org.telegram.ui.DevGramWeatherCityActivity().setOnChosen(this::onUpdateData0));
+    }
+
+    private void onUpdateData0() {
+        PillStackConfig.resetWeatherLocationPromptAttempted();
+        onUpdateData(true);
+    }
+
+    // одновременно может быть несколько стеков (разные экраны) — спрашиваем гео только один раз
+    private static boolean askingLocation;
+
+    private static boolean hasLocationSource() {
+        return !android.text.TextUtils.isEmpty(Weather.getManualCity())
+                || org.telegram.ui.Components.PermissionRequest.hasPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                || org.telegram.ui.Components.PermissionRequest.hasPermission(android.Manifest.permission.ACCESS_FINE_LOCATION);
+    }
+
     @Override
     public void onUpdateData(boolean forceRefresh) {
+        // DevGram: без гео и без ручного города спрашиваем разрешение один раз. Отказ — погода сама
+        // выключается и больше не просит гео, пока её снова не включат в настройках Pill Stack.
+        if (!hasLocationSource()) {
+            if (askingLocation) return;
+            if (PillStackConfig.wasWeatherLocationPromptAttempted()) {
+                PillStackConfig.deactivate(PillStackConfig.WEATHER);
+                return;
+            }
+            askingLocation = true;
+            PillStackConfig.markWeatherLocationPromptAttempted();
+            // Системное окно разрешения напрямую: штатный ensureEitherPermission при первом запросе
+            // показывает «Откройте настройки» и сразу отвечает отказом — погода выключилась бы зря.
+            org.telegram.ui.Components.PermissionRequest.requestPermissions(new String[]{
+                    android.Manifest.permission.ACCESS_COARSE_LOCATION, android.Manifest.permission.ACCESS_FINE_LOCATION}, results -> {
+                askingLocation = false;
+                if (hasLocationSource()) {
+                    PillStackConfig.resetWeatherLocationPromptAttempted();
+                    fetchWeather(forceRefresh);
+                } else {
+                    PillStackConfig.deactivate(PillStackConfig.WEATHER);
+                    BaseFragment f = LaunchActivity.getSafeLastFragment();
+                    if (f != null) {
+                        org.telegram.ui.Components.BulletinFactory.of(f).createSimpleBulletin(R.raw.info,
+                                DevGramLocale.text("Погода выключена. Включить снова можно в настройках Pill Stack")).show();
+                    }
+                }
+            });
+            return;
+        }
+        fetchWeather(forceRefresh);
+    }
+
+    private void fetchWeather(boolean forceRefresh) {
         startLoading();
-        Weather.fetch(forceRefresh, state -> {
+        Weather.fetchForPill(forceRefresh, state -> {
             if (state != null) {
                 markDataUpdated();
                 postDelayed(() -> setData(state, true), 300L);
@@ -125,7 +189,7 @@ public class WeatherPill extends BasePill implements NotificationCenter.Notifica
         if (animated) animateSizeChange();
         iconView.setImageResource(R.drawable.msg_retry);
         iconView.setVisibility(VISIBLE);
-        textView.setText("Повторить", animated);
+        textView.setText(DevGramLocale.text("Повторить"), animated);
         showingWeather = false;
     }
 

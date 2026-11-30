@@ -5,6 +5,7 @@ import static org.telegram.messenger.LocaleController.getString;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.os.Looper;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -35,6 +36,9 @@ import org.telegram.ui.Components.AlertsCreator;
 import org.telegram.ui.Components.PermissionRequest;
 import org.telegram.ui.LaunchActivity;
 import org.telegram.ui.Stories.DarkThemeResourceProvider;
+import org.telegram.ui.web.HttpGetTask;
+
+import org.json.JSONObject;
 
 
 import java.util.Calendar;
@@ -301,33 +305,137 @@ public class Weather {
         }
     }
 
+    // DevGram: ручной город для виджета погоды. Если задан — погода берётся по его
+    // координатам, без постоянной геолокации. Пусто — авто по гео.
+    public static String getManualCity() {
+        return MessagesController.getGlobalMainSettings().getString("dg_weatherCity", "");
+    }
+
+    public static void setManualCity(String name, double lat, double lng) {
+        MessagesController.getGlobalMainSettings().edit()
+                .putString("dg_weatherCity", name == null ? "" : name.trim())
+                .putString("dg_weatherCityLat", Double.toString(lat))
+                .putString("dg_weatherCityLng", Double.toString(lng))
+                .apply();
+    }
+
+    public static void clearManualCity() {
+        MessagesController.getGlobalMainSettings().edit()
+                .remove("dg_weatherCity").remove("dg_weatherCityLat").remove("dg_weatherCityLng").apply();
+    }
+
+    private static double manualCoord(String key) {
+        try {
+            return Double.parseDouble(MessagesController.getGlobalMainSettings().getString(key, "NaN"));
+        } catch (Exception e) {
+            return Double.NaN;
+        }
+    }
+
+    // Результат поиска города (для экрана выбора).
+    public static class CityResult {
+        public final String title;   // «Москва»
+        public final String subtitle; // «Московская область, Россия»
+        public final double lat, lng;
+        public CityResult(String title, String subtitle, double lat, double lng) {
+            this.title = title; this.subtitle = subtitle; this.lat = lat; this.lng = lng;
+        }
+    }
+
+    // Поиск городов по запросу (в фоне, без запроса геолокации) — до 6 вариантов.
+    public static void searchCity(String query, Utilities.Callback<java.util.List<CityResult>> whenGot) {
+        Utilities.globalQueue.postRunnable(() -> {
+            java.util.List<CityResult> out = new java.util.ArrayList<>();
+            try {
+                android.location.Geocoder geocoder = new android.location.Geocoder(
+                        ApplicationLoader.applicationContext, LocaleController.getInstance().getCurrentLocale());
+                java.util.List<android.location.Address> list = geocoder.getFromLocationName(query, 6);
+                if (list != null) {
+                    for (android.location.Address a : list) {
+                        if (!a.hasLatitude() || !a.hasLongitude()) continue;
+                        String title = a.getLocality();
+                        if (TextUtils.isEmpty(title)) title = a.getSubAdminArea();
+                        if (TextUtils.isEmpty(title)) title = a.getAdminArea();
+                        if (TextUtils.isEmpty(title)) title = a.getFeatureName();
+                        if (TextUtils.isEmpty(title)) continue;
+                        StringBuilder sub = new StringBuilder();
+                        if (!TextUtils.isEmpty(a.getAdminArea()) && !a.getAdminArea().equals(title)) sub.append(a.getAdminArea());
+                        if (!TextUtils.isEmpty(a.getCountryName())) {
+                            if (sub.length() > 0) sub.append(", ");
+                            sub.append(a.getCountryName());
+                        }
+                        out.add(new CityResult(title, sub.toString(), a.getLatitude(), a.getLongitude()));
+                    }
+                }
+            } catch (Throwable ignore) {
+            }
+            AndroidUtilities.runOnUIThread(() -> whenGot.run(out));
+        });
+    }
+
     public static void fetch(boolean withProgress, Utilities.Callback<State> whenFetched) {
+        fetchInternal(withProgress, false, whenFetched);
+    }
+
+    /** Weather used by Pill Stack must not depend on the separate story-editor toggle. */
+    public static void fetchForPill(boolean withProgress, Utilities.Callback<State> whenFetched) {
+        fetchInternal(withProgress, true, whenFetched);
+    }
+
+    private static void fetchInternal(boolean withProgress, boolean pillStackRequest, Utilities.Callback<State> whenFetched) {
         if (whenFetched == null) return;
+        // DevGram: прогресс-диалог должен создаваться в главном потоке — иначе его закрытие уходит
+        // в чужой Looper и роняет приложение (CalledFromWrongThreadException в Dialog.dismissDialog)
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            AndroidUtilities.runOnUIThread(() -> fetchInternal(withProgress, pillStackRequest, whenFetched));
+            return;
+        }
+        // DevGram: погода в историях по умолчанию выключена — не дёргаем гео и попап разрешения.
+        if (!pillStackRequest && !org.telegram.messenger.DevGramConfig.weatherInStories) {
+            whenFetched.run(null);
+            return;
+        }
+        final String city = getManualCity();
+        if (!TextUtils.isEmpty(city)) {
+            // Ручной город: используем сохранённые координаты — гео-разрешения не нужны.
+            double lat = manualCoord("dg_weatherCityLat");
+            double lng = manualCoord("dg_weatherCityLng");
+            if (!Double.isNaN(lat) && !Double.isNaN(lng)) {
+                fetchAtLocation(lat, lng, withProgress, whenFetched);
+                return;
+            }
+            whenFetched.run(null);
+            return;
+        }
         getUserLocation(withProgress, location -> {
             if (location == null) {
                 whenFetched.run(null);
                 return;
             }
-
-            Activity activity = LaunchActivity.instance;
-            if (activity == null) activity = AndroidUtilities.findActivity(ApplicationLoader.applicationContext);
-            if (activity == null || activity.isFinishing()) {
-                whenFetched.run(null);
-                return;
-            }
-
-            final AlertDialog progressDialog = withProgress ? new AlertDialog(activity, AlertDialog.ALERT_TYPE_SPINNER, new DarkThemeResourceProvider()) : null;
-            if (withProgress) progressDialog.showDelayed(200);
-            Runnable cancel = fetch(location.getLatitude(), location.getLongitude(), weather -> {
-                if (withProgress) {
-                    progressDialog.dismissUnless(350);
-                }
-                whenFetched.run(weather);
-            });
-            if (withProgress && cancel != null) {
-                progressDialog.setOnCancelListener(di -> cancel.run());
-            }
+            fetchAtLocation(location.getLatitude(), location.getLongitude(), withProgress, whenFetched);
         });
+    }
+
+    // Общая часть: получить погоду по готовым координатам (с прогресс-диалогом при надобности).
+    private static void fetchAtLocation(double lat, double lng, boolean withProgress, Utilities.Callback<State> whenFetched) {
+        Activity activity = LaunchActivity.instance;
+        if (activity == null) activity = AndroidUtilities.findActivity(ApplicationLoader.applicationContext);
+        if (activity == null || activity.isFinishing()) {
+            whenFetched.run(null);
+            return;
+        }
+
+        final AlertDialog progressDialog = withProgress ? new AlertDialog(activity, AlertDialog.ALERT_TYPE_SPINNER, new DarkThemeResourceProvider()) : null;
+        if (withProgress) progressDialog.showDelayed(200);
+        Runnable cancel = fetch(lat, lng, weather -> {
+            if (withProgress) {
+                progressDialog.dismissUnless(350);
+            }
+            whenFetched.run(weather);
+        });
+        if (withProgress && cancel != null) {
+            progressDialog.setOnCancelListener(di -> cancel.run());
+        }
     }
 
     private static String cacheKey;
@@ -396,10 +504,25 @@ public class Weather {
         }
 
         final int[] currentReqId = new int[1];
+        final Runnable[] fallbackCancel = new Runnable[1];
 
         final MessagesController messagesController = MessagesController.getInstance(UserConfig.selectedAccount);
         final ConnectionsManager connectionsManager = ConnectionsManager.getInstance(UserConfig.selectedAccount);
         final String username = messagesController.weatherSearchUsername;
+        final Runnable fallback = () -> {
+            if (fallbackCancel[0] == null) {
+                fallbackCancel[0] = fetchOpenMeteo(lat, lng, key, whenFetched);
+            }
+        };
+
+        // На некоторых конфигурациях Telegram не отдаёт weatherSearchUsername. Pill Stack
+        // всё равно должен работать, поэтому сразу используем публичный погодный источник.
+        if (TextUtils.isEmpty(username)) {
+            fallback.run();
+            return () -> {
+                if (fallbackCancel[0] != null) fallbackCancel[0].run();
+            };
+        }
 
         final TLRPC.User[] bot = new TLRPC.User[] { messagesController.getUser(username) };
         Runnable request = () -> {
@@ -424,7 +547,7 @@ public class Weather {
                         try {
                             temp = Float.parseFloat(rr.description);
                         } catch (Exception e) {
-                            whenFetched.run(null);
+                            fallback.run();
                             return;
                         }
                         final State state = new State();
@@ -440,7 +563,7 @@ public class Weather {
                         return;
                     }
                 }
-                whenFetched.run(null);
+                fallback.run();
             }));
         };
 
@@ -460,7 +583,7 @@ public class Weather {
                         return;
                     }
                 }
-                whenFetched.run(null);
+                fallback.run();
             }));
         } else {
             request.run();
@@ -471,12 +594,61 @@ public class Weather {
                 connectionsManager.cancelRequest(currentReqId[0], true);
                 currentReqId[0] = 0;
             }
+            if (fallbackCancel[0] != null) fallbackCancel[0].run();
         };
+    }
+
+    private static Runnable fetchOpenMeteo(double lat, double lng, String key, Utilities.Callback<State> whenFetched) {
+        HttpGetTask task = new HttpGetTask(result -> {
+            if (TextUtils.isEmpty(result)) {
+                whenFetched.run(null);
+                return;
+            }
+            try {
+                JSONObject current = new JSONObject(result).getJSONObject("current_weather");
+                State state = new State();
+                state.lat = lat;
+                state.lng = lng;
+                state.temperature = (float) current.getDouble("temperature");
+                state.emoji = weatherEmoji(current.optInt("weathercode", 0));
+                cacheKey = key;
+                cacheValue = state;
+                whenFetched.run(state);
+            } catch (Throwable e) {
+                FileLog.e(e);
+                whenFetched.run(null);
+            }
+        });
+        task.execute("https://api.open-meteo.com/v1/forecast?latitude=" + lat
+                + "&longitude=" + lng + "&current_weather=true&temperature_unit=celsius");
+        return () -> task.cancel(true);
+    }
+
+    private static String weatherEmoji(int code) {
+        if (code == 0) return "☀";
+        if (code <= 2) return "🌤";
+        if (code == 3) return "☁";
+        if (code == 45 || code == 48) return "😶‍🌫";
+        if (code >= 95) return "⛈";
+        if ((code >= 71 && code <= 77) || code == 85 || code == 86) return "🌨";
+        if (code == 56 || code == 57 || code == 66 || code == 67) return "🌨";
+        if (code >= 51 && code <= 82) return "🌧";
+        return "🌤";
     }
 
     @SuppressLint("MissingPermission")
     public static void getUserLocation(boolean withProgress, Utilities.Callback<Location> whenGot) {
         if (whenGot == null) return;
+
+        // DevGram: тихие (фоновые) запросы погоды не показывают попап разрешения — только если гео
+        // уже выдано. Попап допустим лишь по явному действию (withProgress=true, тап «добавить погоду»),
+        // чтобы не спрашивать каждый раз при открытии редактора/пикера виджетов.
+        if (!withProgress
+                && !PermissionRequest.hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+                && !PermissionRequest.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            whenGot.run(null);
+            return;
+        }
 
         PermissionRequest.ensureEitherPermission(R.raw.permission_request_location, R.string.PermissionNoLocationStory,
             new String[] { Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION },
@@ -504,7 +676,7 @@ public class Weather {
                         try {
                             final Context finalContext = context;
                             AlertDialog.Builder builder = new AlertDialog.Builder(context);
-                            builder.setTopAnimation(R.raw.permission_request_location, AlertsCreator.PERMISSIONS_REQUEST_TOP_ICON_SIZE, false, Theme.getColor(Theme.key_dialogTopBackground));
+                            builder.setTopAnimation(R.raw.permission_request_location, AlertsCreator.PERMISSIONS_REQUEST_TOP_ICON_SIZE, false, Theme.getColor(Theme.key_dialogTopBackground)); builder.setTopBackgroundColorKey(Theme.key_dialogTopBackground, null);
                             builder.setMessage(getString(R.string.GpsDisabledAlertText));
                             builder.setPositiveButton(getString(R.string.Enable), (dialog, id) -> {
                                 try {

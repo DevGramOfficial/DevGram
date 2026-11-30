@@ -16,7 +16,7 @@
     <string name="ForkSectionBots">البوتات والمتصفح</string>
     <string name="ForkSectionSystem">النظام والتحديثات</string>
     <string name="WebSocketTransport">الاتصال عبر WebSocket</string>
-    <string name="WebSocketTransportInfo">يوجّه حركة بيانات تيليجرام عبر اتصال WebSocket مشفّر (WSS). قد يساعد عندما يكون الاتصال العادي مقيّدًا أو محجوبًا. اترك حقل النطاق فارغًا لاستخدام مرحّلات عامة يتم تحديثها تلقائيًا، أو أدخل نطاقك الخاص للحصول على اتصال أكثر استقرارًا. أوقفه إذا توقف الاتصال عن العمل.</string>
+    <string name="WebSocketTransportInfo">يوجّه حركة بيانات تيليجرام عبر اتصال WebSocket مشفّر (WSS). قد يساعد عندما يكون الاتصال العادي مقيّدًا أو محجوبًا. اترك حقل النطاق فارغًا لاستخدام مرحّلات عامة يتم تحديثها تلقائيًا، أو أدخل نطاقك الخاص للحصول على اتصال أكثر استقرارًا. المرحّلات العامة يديرها أطراف ثالثة ويمكنها رؤية عنوان IP الخاص بك وبيانات الاتصال الوصفية، لكن ليس محتوى رسائلك. أوقفه إذا توقف الاتصال عن العمل.</string>
     <string name="WebSocketDomain">نطاق WebSocket</string>
     <string name="WebSocketDomainAuto">تلقائي</string>
     <string name="ForkSectionBackup">نسخة احتياطية</string>
@@ -32,6 +32,9 @@
     <string name="OfflineTranscriptionInfo">يتم التفريغ على جهازك عبر تطبيق محرّك منفصل، مثل **Scrib** على F-Droid.</string>
     <string name="OfflineTranscriptionMissing">التطبيق غير مثبت</string>
     <string name="OfflineTranscriptionNoModel">لم يتم تنزيل أي نموذج بعد. افتح %1$s لتنزيل نموذج لغوي.</string>
+    <string name="VideoSubtitles">ترجمات</string>
+    <string name="VideoSubtitlesGenerating">جارٍ إنشاء الترجمات…</string>
+    <string name="VideoSubtitlesUnavailable">نزّل الفيديو لإنشاء الترجمات</string>
     <string name="DropScreenshotCaptionInfo">إزالة التسمية التوضيحية عند مشاركة لقطة شاشة من تطبيق آخر.</string>
     <string name="HideInAppHintsInfo">إخفاء لافتات العروض في قائمة الدردشات وتلميح عيد الميلاد داخل الدردشات.</string>
     <string name="HideBottomButtonInfo">تفريغ زر الشريط السفلي (كتم، انضمام) وتجاهل النقر عليه.</string>
@@ -87,7 +90,7 @@
     <string name="formatterDay12HSec">h:mm:ss ص</string>
     <string name="CopyWithoutProtocol">نسخ بدون بروتوكول</string>
     <!--fork settings view-->
-    <string name="ForkSettingsTitle">إعدادات عميل Fork</string>
+    <string name="ForkSettingsTitle">إعدادات عميل DevGram</string>
     <string name="ForkCheckUpdate">تحقق من التحديثات</string>
     <string name="SquareAvatars">أفاتارات مربعة</string>
     <string name="AvatarShape">شكل الصورة الرمزية</string>
@@ -108,6 +111,10 @@
     <string name="RearVideoMessages">الكاميرا الخلفية في رسائل الفيديو</string>
     <string name="ReplaceForward">استبدال إعادة التوجيه الأصلية</string>
     <string name="HideSensitiveData">إخفاء البيانات الحساسة</string>
+    <string name="HideSensitivePhone">إخفاء رقم الهاتف</string>
+    <string name="HideSensitiveUsername">إخفاء اسم المستخدم</string>
+    <string name="HideSensitiveBio">إخفاء النبذة التعريفية</string>
+    <string name="HideSensitiveId">إخفاء معرف الحساب</string>
     <string name="SystemCamera">استخدام الكاميرا النظامية للصورة</string>
     <string name="SystemCameraInfo">فقط في حوار المرفقات</string>
     <string name="MentionByName">ذكر المستخدم بالاسم</string>

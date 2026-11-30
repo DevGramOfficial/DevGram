@@ -65,6 +65,7 @@ import org.telegram.ui.ActionBar.ActionBarPopupWindow;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.INavigationLayout;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.Cells.SharedPhotoVideoCell2;
 import org.telegram.ui.Cells.TextCell;
 import org.telegram.ui.Cells.UserCell;
@@ -72,7 +73,7 @@ import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
 import org.telegram.ui.Components.blur3.drawable.color.BlurredBackgroundProvider;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceBitmap;
+import org.telegram.utils.glass.source.GlassSourceBitmap;
 import org.telegram.ui.Components.blur3.utils.Blur3Utils;
 import org.telegram.ui.ContactsActivity;
 import org.telegram.ui.DialogsActivity;
@@ -144,7 +145,7 @@ public class ItemOptions {
     }
 
     public ActionBarPopupWindow actionBarPopupWindow;
-    private BlurredBackgroundSourceBitmap scrimBlur3SourceBitmap;
+    private GlassSourceBitmap scrimBlur3SourceBitmap;
     private final float[] point = new float[2];
 
     private Runnable dismissListener;
@@ -157,6 +158,12 @@ public class ItemOptions {
 
     private boolean blur;
     private boolean blurForMenu;
+    private boolean longPressSelectionEnabled = true;
+
+    public ItemOptions setLongPressSelectionEnabled(boolean enabled) {
+        longPressSelectionEnabled = enabled;
+        return this;
+    }
 
     public ItemOptions setBlur(boolean blur, boolean blurForMenu) {
         this.blur = blur;
@@ -341,6 +348,10 @@ public class ItemOptions {
         return add(iconResId, text, false, onClickListener);
     }
 
+    public ItemOptions add(int iconResId, CharSequence text, CharSequence subtext, Runnable onClickListener) {
+        return add(iconResId, null, text, subtext, Theme.key_actionBarDefaultSubmenuItemIcon, Theme.key_actionBarDefaultSubmenuItem, onClickListener);
+    }
+
     public ItemOptions add(Drawable icon, CharSequence text, Runnable onClickListener) {
         return add(0, icon, text, Theme.key_actionBarDefaultSubmenuItemIcon, Theme.key_actionBarDefaultSubmenuItem, onClickListener);
     }
@@ -358,6 +369,10 @@ public class ItemOptions {
     }
 
     public ItemOptions add(int iconResId, Drawable iconDrawable, CharSequence text, int iconColorKey, int textColorKey, Runnable onClickListener) {
+        return add(iconResId, iconDrawable, text, null, iconColorKey, textColorKey, onClickListener);
+    }
+
+    public ItemOptions add(int iconResId, Drawable iconDrawable, CharSequence text, CharSequence subtext, int iconColorKey, int textColorKey, Runnable onClickListener) {
         if (context == null) {
             return this;
         }
@@ -369,9 +384,24 @@ public class ItemOptions {
         } else {
             subItem.setText(text);
         }
+        if (!TextUtils.isEmpty(subtext)) {
+            subItem.setSubtext(subtext);
+        }
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(textColorKey, resourcesProvider), .12f));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(textColorKey, iconColorKey);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
+
+        }
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(textColorKey, .12f);
+        }
 
         subItem.setOnClickListener(view1 -> {
             if (onClickListener != null) {
@@ -399,9 +429,20 @@ public class ItemOptions {
         AndroidUtilities.removeFromParent(subItem);
         subItem.setPadding(dp(18), 0, dp(18), 0);
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon, resourcesProvider));
-        subItem.setSelectorColor(Theme.getColor(Theme.key_groupcreate_sectionText, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider), .12f));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(Theme.key_actionBarDefaultSubmenuItem, Theme.key_actionBarDefaultSubmenuItemIcon);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon, resourcesProvider));
+
+        }
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(Theme.key_actionBarDefaultSubmenuItem, .12f);
+        }
 
         if (minWidthDp > 0) {
             subItem.setMinimumWidth(dp(minWidthDp));
@@ -448,7 +489,7 @@ public class ItemOptions {
         final int textColorKey = Theme.key_actionBarDefaultSubmenuItem;
         final int iconColorKey = Theme.key_actionBarDefaultSubmenuItemIcon;
 
-        ActionBarMenuSubItem subItem = new ActionBarMenuSubItem(context, iconResId != 0 ? 2 : 1, false, false, resourcesProvider);
+        ActionBarMenuSubItem subItem = new ActionBarMenuSubItem(context, iconResId != 0 || icon != null ? 2 : 1, false, false, resourcesProvider);
         subItem.setPadding(dp(18), 0, dp(18), 0);
         if (icon != null) {
             subItem.setTextAndIcon(text, 0, icon);
@@ -459,8 +500,20 @@ public class ItemOptions {
         }
         subItem.setChecked(checked);
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(textColorKey, resourcesProvider), .12f));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(textColorKey, iconColorKey);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
+
+        }
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(textColorKey, .12f);
+        }
 
         subItem.setOnClickListener(view1 -> {
             if (onClickListener != null) {
@@ -495,8 +548,20 @@ public class ItemOptions {
         ActionBarMenuSubItem subItem = new ActionBarMenuSubItem(context, true, false, false, resourcesProvider);
         subItem.setPadding(dp(18), 0, dp(18), 0);
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(textColorKey, resourcesProvider), .12f));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(textColorKey, iconColorKey);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
+
+        }
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(textColorKey, .12f);
+        }
 
         if (minWidthDp > 0) {
             subItem.setMinimumWidth(dp(minWidthDp));
@@ -544,9 +609,21 @@ public class ItemOptions {
             subItem.setTextAndIcon(text, R.drawable.msg_bot);
         }
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(textColorKey, iconColorKey);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
+
+        }
         subItem.setIconColorImage(iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(textColorKey, resourcesProvider), .12f));
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(textColorKey, .12f);
+        }
 
         subItem.setOnClickListener(view1 -> {
             if (onClickListener != null) {
@@ -601,7 +678,7 @@ public class ItemOptions {
         BackupImageView imageView = new BackupImageView(context);
         AvatarDrawable avatarDrawable = new AvatarDrawable();
         avatarDrawable.setInfo(obj);
-        imageView.setRoundRadius(dp(34));
+        imageView.setRoundRadius(dp(17));
         imageView.setForUserOrChat(obj, avatarDrawable);
         imageView.setScaleX(checked ? 0.84f : 1.0f);
         imageView.setScaleY(checked ? 0.84f : 1.0f);
@@ -610,12 +687,26 @@ public class ItemOptions {
         if (checked) {
             final float strokeWidth = 2;
             View checkView = new View(context);
-            checkView.setBackground(Theme.createOutlineCircleDrawable(dp(34), Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider), dp(strokeWidth)));
+            final Drawable checkDrawable = Theme.createOutlineCircleDrawable(dp(34), Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider), dp(strokeWidth));
+            checkView.setBackground(checkDrawable);
+            ThemeBind.drawableColorFilter(checkView, checkDrawable, Theme.key_featuredStickers_addButton, resourcesProvider, PorterDuff.Mode.SRC_IN);
             subItem.addView(checkView, LayoutHelper.createFrame(34 + strokeWidth, 34 + strokeWidth, Gravity.CENTER_VERTICAL | (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT), -5 - strokeWidth / 2.0f, 0, -5, 0));
         }
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(textColorKey, resourcesProvider), .12f));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(textColorKey, iconColorKey);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
+
+        }
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(textColorKey, .12f);
+        }
 
         subItem.setOnClickListener(view1 -> {
             if (onClickListener != null) {
@@ -653,7 +744,7 @@ public class ItemOptions {
         imageView.getImageReceiver().setCurrentAccount(account);
         AvatarDrawable avatarDrawable = new AvatarDrawable();
         avatarDrawable.setInfo(user);
-        imageView.setRoundRadius(dp(34));
+        imageView.setRoundRadius(dp(17));
         imageView.setForUserOrChat(user, avatarDrawable);
         imageView.setScaleX(checked ? 0.84f : 1.0f);
         imageView.setScaleY(checked ? 0.84f : 1.0f);
@@ -662,12 +753,26 @@ public class ItemOptions {
         if (checked) {
             final float strokeWidth = 2;
             View checkView = new View(context);
-            checkView.setBackground(Theme.createOutlineCircleDrawable(dp(34), Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider), dp(strokeWidth)));
+            final Drawable checkDrawable = Theme.createOutlineCircleDrawable(dp(34), Theme.getColor(Theme.key_featuredStickers_addButton, resourcesProvider), dp(strokeWidth));
+            checkView.setBackground(checkDrawable);
+            ThemeBind.drawableColorFilter(checkView, checkDrawable, Theme.key_featuredStickers_addButton, resourcesProvider, PorterDuff.Mode.SRC_IN);
             subItem.addView(checkView, LayoutHelper.createFrame(34 + strokeWidth, 34 + strokeWidth, Gravity.CENTER_VERTICAL | (LocaleController.isRTL ? Gravity.RIGHT : Gravity.LEFT), -5 - strokeWidth / 2.0f, 0, -5, 0));
         }
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(textColorKey, resourcesProvider), .12f));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(textColorKey, iconColorKey);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(textColorKey, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(iconColorKey, resourcesProvider));
+
+        }
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(textColorKey, .12f);
+        }
 
         subItem.setOnClickListener(view1 -> {
             if (onClickListener != null) {
@@ -695,8 +800,20 @@ public class ItemOptions {
         subItem.setText(text);
         subItem.setSubtext(subtext);
 
-        subItem.setColors(textColor != null ? textColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon, resourcesProvider));
-        subItem.setSelectorColor(selectorColor != null ? selectorColor : Theme.multAlpha(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider), .12f));
+        if (textColor == null && iconColor == null) {
+
+            subItem.setColorKeys(Theme.key_actionBarDefaultSubmenuItem, Theme.key_actionBarDefaultSubmenuItemIcon);
+
+        } else {
+
+            subItem.setColors(textColor != null ? textColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider), iconColor != null ? iconColor : Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon, resourcesProvider));
+
+        }
+        if (selectorColor != null) {
+            subItem.setSelectorColor(selectorColor);
+        } else {
+            subItem.setSelectorColorKey(Theme.key_actionBarDefaultSubmenuItem, .12f);
+        }
 
         subItem.setOnClickListener(view1 -> {
             if (onClickListener != null) {
@@ -861,7 +978,7 @@ public class ItemOptions {
 
     public ItemOptions addProfile(TLObject obj, CharSequence subtitle, Runnable onClickListener) {
         final FrameLayout userButton = new FrameLayout(context);
-        userButton.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 0, 12));
+        ThemeBind.selectorBackground(userButton, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 0, 12), null, ThemeBind.of(Theme.key_listSelector), resourcesProvider);
 
         final BackupImageView imageView = new BackupImageView(context);
         imageView.setRoundRadius(dp(17));
@@ -871,7 +988,7 @@ public class ItemOptions {
         userButton.addView(imageView, LayoutHelper.createFrame(34, 34, Gravity.LEFT | Gravity.CENTER_VERTICAL, 13, 0, 0, 0));
 
         final TextView titleText = new TextView(context);
-        titleText.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, resourcesProvider));
+        ThemeBind.textColor(titleText, Theme.key_dialogTextBlack, resourcesProvider);
         titleText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
         titleText.setEllipsize(TextUtils.TruncateAt.END);
         titleText.setSingleLine(true);
@@ -884,7 +1001,7 @@ public class ItemOptions {
         userButton.addView(titleText, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.FILL_HORIZONTAL | Gravity.TOP, 59, 6, 16, 0));
 
         final TextView subtitleText = new TextView(context);
-        subtitleText.setTextColor(Theme.getColor(Theme.key_dialogTextGray2, resourcesProvider));
+        ThemeBind.textColor(subtitleText, Theme.key_dialogTextGray2, resourcesProvider);
         subtitleText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
         subtitleText.setText(AndroidUtilities.replaceArrows(subtitle, false, dp(1), dp(.66f)));
         userButton.addView(subtitleText, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, Gravity.FILL_HORIZONTAL | Gravity.TOP, 59, 27, 16, 0));
@@ -902,7 +1019,7 @@ public class ItemOptions {
 
     public ItemOptions addProfileCustom(TLObject obj, CharSequence text, Runnable onClickListener) {
         final FrameLayout userButton = new FrameLayout(context);
-        userButton.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 0, 12));
+        ThemeBind.selectorBackground(userButton, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_listSelector, resourcesProvider), 0, 12), null, ThemeBind.of(Theme.key_listSelector), resourcesProvider);
 
         final BackupImageView imageView = new BackupImageView(context);
         imageView.setRoundRadius(dp(17));
@@ -912,7 +1029,7 @@ public class ItemOptions {
         userButton.addView(imageView, LayoutHelper.createFrame(34, 34, Gravity.LEFT | Gravity.TOP, 13, 11, 0, 11));
 
         final TextView titleText = new TextView(context);
-        titleText.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, resourcesProvider));
+        ThemeBind.textColor(titleText, Theme.key_dialogTextBlack, resourcesProvider);
         titleText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
         titleText.setText(text);
         titleText.setMaxWidth(dp(150));
@@ -945,7 +1062,7 @@ public class ItemOptions {
             }
         };
         textView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, textSizeDp);
-        textView.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, resourcesProvider));
+        ThemeBind.textColor(textView, Theme.key_dialogTextBlack, resourcesProvider);
         textView.setPadding(dp(13), dp(8), dp(13), dp(8));
         textView.setText(Emoji.replaceEmoji(text, textView.getPaint().getFontMetricsInt(), false));
         textView.setTag(R.id.fit_width_tag, 1);
@@ -1212,16 +1329,16 @@ public class ItemOptions {
                 if (first instanceof ActionBarMenuSubItem) {
                     ((ActionBarMenuSubItem) first).updateSelectorBackground(true, first == last, 12);
                 } else if (first instanceof MessagePreviewView.ToggleButton || first instanceof FrameLayout) {
-                    first.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 12, first == last ? 12 : 0));
+                    ThemeBind.selectorBackground(first, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 12, first == last ? 12 : 0), null, ThemeBind.of(Theme.key_dialogButtonSelector), resourcesProvider);
                 } else if (first != null && first.getBackground() instanceof RippleDrawable) {
-                    first.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 12, first == last ? 12 : 0));
+                    ThemeBind.selectorBackground(first, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), 12, first == last ? 12 : 0), null, ThemeBind.of(Theme.key_dialogButtonSelector), resourcesProvider);
                 }
                 if (last instanceof ActionBarMenuSubItem) {
                     ((ActionBarMenuSubItem) last).updateSelectorBackground(last == first, true, 12);
                 } else if (last instanceof MessagePreviewView.ToggleButton || last instanceof FrameLayout) {
-                    last.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), first == last ? 12 : 0, 12));
+                    ThemeBind.selectorBackground(last, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), first == last ? 12 : 0, 12), null, ThemeBind.of(Theme.key_dialogButtonSelector), resourcesProvider);
                 } else if (last != null && last.getBackground() instanceof RippleDrawable) {
-                    last.setBackground(Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), first == last ? 12 : 0, 12));
+                    ThemeBind.selectorBackground(last, Theme.createRadSelectorDrawable(Theme.getColor(Theme.key_dialogButtonSelector, resourcesProvider), first == last ? 12 : 0, 12), null, ThemeBind.of(Theme.key_dialogButtonSelector), resourcesProvider);
                 }
             }
         }
@@ -1232,6 +1349,7 @@ public class ItemOptions {
         return this;
     }
     public ItemOptions show() {
+        if (DevGramClassicDesign.enabled()) { blur = false; blurForMenu = false; }
         if (actionBarPopupWindow != null || linearLayout != null) {
             return this;
         }
@@ -1266,7 +1384,7 @@ public class ItemOptions {
         }
 
         if ((blur || blurForMenu) && scrimBlur3SourceBitmap == null) {
-            scrimBlur3SourceBitmap = new BlurredBackgroundSourceBitmap();
+            scrimBlur3SourceBitmap = new GlassSourceBitmap();
         }
 
         ViewGroup container = pointContainer = this.container == null ? fragment.getParentLayout().getOverlayContainerView() : this.container;
@@ -1482,7 +1600,8 @@ public class ItemOptions {
             }
         }
 
-        if (discardScrolls) {
+        if (!longPressSelectionEnabled) {
+            // End the gesture that opened the menu so its source view cannot keep scrolling.
             if (fragment != null && fragment.getFragmentView() != null) {
                 fragment.getFragmentView().getRootView().dispatchTouchEvent(AndroidUtilities.emptyMotionEvent());
             } else if (this.container != null) {
@@ -1492,6 +1611,7 @@ public class ItemOptions {
 
         if (blurForMenu && scrimBlur3SourceBitmap != null) {
             setGapBackgroundColor(Theme.multAlpha(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, resourcesProvider), 0.06f));
+            bindGapBackgroundColor(ThemeBind.multAlpha(Theme.key_actionBarDefaultSubmenuItem, 0.06f));
             BlurredBackgroundDrawable bg = new BlurredBackgroundDrawableViewFactory(scrimBlur3SourceBitmap)
                 .create(layout, true)
                 .setColorProvider(BlurredBackgroundProviderImpl.scrimMenuBackground(resourcesProvider))
@@ -1511,7 +1631,9 @@ public class ItemOptions {
             (int) (offsetY = (Y + this.translateY))
         );
 
-        installHoverReleaseListener();
+        if (longPressSelectionEnabled) {
+            installHoverReleaseListener();
+        }
 
         if (followScrim) {
             installFollowListeners();
@@ -1671,6 +1793,21 @@ public class ItemOptions {
         return this;
     }
 
+    public static void setGapBackgroundColor(ViewGroup viewGroup, int color) {
+        if (viewGroup == null) {
+            return;
+        }
+
+        for (int j = 0; j < viewGroup.getChildCount(); ++j) {
+            final View child = viewGroup.getChildAt(j);
+            if (child instanceof ActionBarPopupWindow.GapView) {
+                ((ActionBarPopupWindow.GapView) child).setColor(color);
+            } else if (child instanceof ViewGroup) {
+                setGapBackgroundColor((ViewGroup) child, color);
+            }
+        }
+    }
+    
     private Integer gapBackgroundColor;
     public ItemOptions setGapBackgroundColor(int color) {
         gapBackgroundColor = color;
@@ -1691,6 +1828,26 @@ public class ItemOptions {
             }
         }
         return this;
+    }
+
+    private void bindGapBackgroundColor(ThemeBind.Spec spec) {
+        if (layout == null) {
+            return;
+        }
+        for (int j = 0; j < layout.getChildCount(); ++j) {
+            View child = j == layout.getChildCount() - 1 ? lastLayout : layout.getChildAt(j);
+            if (child instanceof ActionBarPopupWindow.ActionBarPopupWindowLayout) {
+                ActionBarPopupWindow.ActionBarPopupWindowLayout l = (ActionBarPopupWindow.ActionBarPopupWindowLayout) child;
+                for (int i = 0; i < l.getItemsCount(); ++i) {
+                    View child2 = l.getItemAt(i);
+                    if (child2 instanceof ActionBarPopupWindow.GapView) {
+                        ThemeBind.backgroundColor(child2, spec, resourcesProvider);
+                    }
+                }
+            } else if (child instanceof ActionBarPopupWindow.GapView) {
+                ThemeBind.backgroundColor(child, spec, resourcesProvider);
+            }
+        }
     }
 
     private Integer textColor, iconColor;
@@ -1816,8 +1973,96 @@ public class ItemOptions {
     private View hoveredItem;
     private final int[] hoverLoc = new int[2];
 
+    private float hoverStartX = Float.NaN, hoverStartY = Float.NaN;
+    private boolean hoverArmed;
+    private androidx.recyclerview.widget.RecyclerView hoverListView;
+    private androidx.recyclerview.widget.RecyclerView.OnItemTouchListener hoverItemTouchListener;
+
+    /** Ведём палец по произвольному меню (ActionBarPopupWindowLayout): подсветка и нажатие при отпускании. */
+    public static boolean dispatchCapturedTouchEvent(android.view.ViewGroup menu, MotionEvent event) {
+        boolean clicked = false;
+        if (menu == null || menu.getParent() == null) {
+            return false;
+        }
+        MotionEvent copy = MotionEvent.obtain(event);
+        int[] location = new int[2];
+        menu.getLocationOnScreen(location);
+        copy.offsetLocation(-location[0], -location[1]);
+        menu.dispatchTouchEvent(copy);
+        if (event.getAction() == MotionEvent.ACTION_MOVE) {
+            highlightViewsAt(menu, event.getRawX(), event.getRawY());
+        } else if (event.getAction() == MotionEvent.ACTION_UP) {
+            clicked = clickViewAt(menu, event.getRawX(), event.getRawY());
+            clearPressedViews(menu);
+        } else if (event.getAction() == MotionEvent.ACTION_CANCEL) {
+            clearPressedViews(menu);
+        }
+        copy.recycle();
+        return clicked;
+    }
+
+    private static void highlightViewsAt(android.view.ViewGroup group, float x, float y) {
+        int[] loc = new int[2];
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            child.getLocationOnScreen(loc);
+            boolean inside = x >= loc[0] && x <= loc[0] + child.getWidth() && y >= loc[1] && y <= loc[1] + child.getHeight();
+            if (child.isClickable()) {
+                if (inside && !child.isPressed()) {
+                    child.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP, android.view.HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
+                }
+                if (child.isPressed() != inside) {
+                    child.setPressed(inside);
+                }
+                if (inside) {
+                    child.drawableHotspotChanged(x - loc[0], y - loc[1]);
+                }
+            }
+            if (child instanceof android.view.ViewGroup) {
+                highlightViewsAt((android.view.ViewGroup) child, x, y);
+            }
+        }
+    }
+
+    private static boolean clickViewAt(android.view.ViewGroup group, float x, float y) {
+        int[] loc = new int[2];
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            child.getLocationOnScreen(loc);
+            if (x >= loc[0] && x <= loc[0] + child.getWidth() && y >= loc[1] && y <= loc[1] + child.getHeight()) {
+                if (child.isClickable()) {
+                    child.performClick();
+                    return true;
+                }
+                if (child instanceof android.view.ViewGroup && clickViewAt((android.view.ViewGroup) child, x, y)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void clearPressedViews(android.view.ViewGroup group) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child == null) continue;
+            if (child.isPressed()) child.setPressed(false);
+            if (child instanceof android.view.ViewGroup) clearPressedViews((android.view.ViewGroup) child);
+        }
+    }
+
+    /** Меню на экране: в своём окне или встроено в другой диалог (ScrimOptions). */
+    private boolean canHandleCapturedTouch() {
+        if (layout == null) {
+            return false;
+        }
+        return (actionBarPopupWindow != null && actionBarPopupWindow.isShowing()) || layout.getParent() != null;
+    }
+
     public void dispatchCapturedTouchEvent(MotionEvent event) {
-        if (layout == null || actionBarPopupWindow == null || !actionBarPopupWindow.isShowing()) {
+        if (!canHandleCapturedTouch()) {
             return;
         }
         MotionEvent copy = MotionEvent.obtain(event);
@@ -1825,45 +2070,146 @@ public class ItemOptions {
         layout.getLocationOnScreen(location);
         copy.offsetLocation(-location[0], -location[1]);
         layout.dispatchTouchEvent(copy);
-        if (event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-            updateHover((int) event.getRawX(), (int) event.getRawY());
-        } else if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-            releaseHover((int) event.getRawX(), (int) event.getRawY());
-        } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-            cancelHover();
-        }
+        handleHoverEvent(event);
         copy.recycle();
     }
 
-    private void installHoverReleaseListener() {
-        if (scrimView == null) return;
-        if (scrimView.getParent() != null) {
-            scrimView.getParent().requestDisallowInterceptTouchEvent(true);
+    /**
+     * Палец после долгого нажатия не отпущен: ведём его по меню и выбираем пункт при отпускании.
+     * Работает и когда источник лежит в списке (RecyclerView перехватил бы жест).
+     */
+    public void installHoverReleaseListener() {
+        if (scrimView == null || !longPressSelectionEnabled) return;
+        resetHoverArming();
+        android.view.ViewParent list = scrimView.getParent();
+        while (list != null && !(list instanceof androidx.recyclerview.widget.RecyclerView)) {
+            list = list.getParent();
+        }
+        final android.view.ViewParent outer = list != null ? list.getParent() : scrimView.getParent();
+        if (list != null) {
+            list.requestDisallowInterceptTouchEvent(false);
+        }
+        if (outer != null) {
+            outer.requestDisallowInterceptTouchEvent(true);
         }
         final WeakReference<ItemOptions> weakSelf = new WeakReference<>(this);
         scrimView.setOnTouchListener(hoverReleaseListener = (v, event) -> {
             final ItemOptions self = weakSelf.get();
-            if (self == null || self.actionBarPopupWindow == null || !self.actionBarPopupWindow.isShowing()) {
+            if (self == null || !self.canHandleCapturedTouch()) {
                 v.setOnTouchListener(null);
                 return false;
             }
-            if (v.getParent() != null) {
-                v.getParent().requestDisallowInterceptTouchEvent(true);
+            if (outer != null) {
+                outer.requestDisallowInterceptTouchEvent(true);
             }
-            final int action = event.getActionMasked();
-            if (action == MotionEvent.ACTION_MOVE) {
-                self.updateHover((int) event.getRawX(), (int) event.getRawY());
-            } else if (action == MotionEvent.ACTION_UP) {
-                self.releaseHover((int) event.getRawX(), (int) event.getRawY());
-                v.setOnTouchListener(null);
-                self.hoverReleaseListener = null;
-            } else if (action == MotionEvent.ACTION_CANCEL) {
-                self.cancelHover();
+            if (self.handleHoverEvent(event)) {
                 v.setOnTouchListener(null);
                 self.hoverReleaseListener = null;
             }
             return true;
         });
+        if (list instanceof androidx.recyclerview.widget.RecyclerView) {
+            androidx.recyclerview.widget.RecyclerView recyclerView = (androidx.recyclerview.widget.RecyclerView) list;
+            hoverListView = recyclerView;
+            hoverItemTouchListener = new androidx.recyclerview.widget.RecyclerView.SimpleOnItemTouchListener() {
+                @Override
+                public boolean onInterceptTouchEvent(@NonNull androidx.recyclerview.widget.RecyclerView rv, @NonNull MotionEvent e) {
+                    ItemOptions self = weakSelf.get();
+                    if (self == null || !self.canHandleCapturedTouch() || e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        removeLater(rv, this);
+                        return false;
+                    }
+                    if (self.handleHoverEvent(e)) {
+                        self.removeHoverItemTouchListener();
+                    }
+                    return true;
+                }
+
+                @Override
+                public void onTouchEvent(@NonNull androidx.recyclerview.widget.RecyclerView rv, @NonNull MotionEvent e) {
+                    ItemOptions self = weakSelf.get();
+                    if (self == null) {
+                        removeLater(rv, this);
+                    } else if (self.handleHoverEvent(e)) {
+                        self.removeHoverItemTouchListener();
+                    }
+                }
+            };
+            recyclerView.addOnItemTouchListener(hoverItemTouchListener);
+        }
+    }
+
+    /** true — жест закончен (палец отпущен или отменён). */
+    private boolean handleHoverEvent(MotionEvent event) {
+        final int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_MOVE) {
+            if (isHoverArmed(event)) {
+                updateHover((int) event.getRawX(), (int) event.getRawY());
+            }
+            return false;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            if (isHoverArmed(event)) {
+                releaseHover((int) event.getRawX(), (int) event.getRawY());
+            } else {
+                cancelHover();
+            }
+            resetHoverArming();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            cancelHover();
+            resetHoverArming();
+            return true;
+        }
+        return false;
+    }
+
+    /** Выбор начинается, только когда палец сдвинулся дальше порога — простое отпускание ничего не нажимает. */
+    private boolean isHoverArmed(MotionEvent event) {
+        if (!hoverArmed && isOutsideSource(event)) {
+            // палец уже ушёл с кнопки, от которой открыли меню, — значит, он ведёт по меню;
+            // раньше порог считался от первого движения, и быстрый рывок с отпусканием на пункте не выбирал его
+            hoverArmed = true;
+        }
+        if (!hoverArmed) {
+            if (Float.isNaN(hoverStartX)) {
+                hoverStartX = event.getRawX();
+                hoverStartY = event.getRawY();
+            } else {
+                hoverArmed = Math.hypot(event.getRawX() - hoverStartX, event.getRawY() - hoverStartY) > android.view.ViewConfiguration.get(layout.getContext()).getScaledTouchSlop();
+            }
+        }
+        return hoverArmed;
+    }
+
+    private boolean isOutsideSource(MotionEvent event) {
+        if (scrimView == null || !scrimView.isAttachedToWindow()) {
+            return false;
+        }
+        int[] location = new int[2];
+        scrimView.getLocationOnScreen(location);
+        int slop = android.view.ViewConfiguration.get(scrimView.getContext()).getScaledTouchSlop();
+        float x = event.getRawX(), y = event.getRawY();
+        return x < location[0] - slop || x > location[0] + scrimView.getWidth() + slop
+                || y < location[1] - slop || y > location[1] + scrimView.getHeight() + slop;
+    }
+
+    private void resetHoverArming() {
+        hoverStartX = hoverStartY = Float.NaN;
+        hoverArmed = false;
+    }
+
+    private static void removeLater(androidx.recyclerview.widget.RecyclerView rv, androidx.recyclerview.widget.RecyclerView.OnItemTouchListener listener) {
+        AndroidUtilities.runOnUIThread(() -> rv.removeOnItemTouchListener(listener));
+    }
+
+    private void removeHoverItemTouchListener() {
+        if (hoverListView != null && hoverItemTouchListener != null) {
+            removeLater(hoverListView, hoverItemTouchListener);
+        }
+        hoverListView = null;
+        hoverItemTouchListener = null;
     }
 
     private void clearHoverListener() {
@@ -1872,9 +2218,90 @@ public class ItemOptions {
             scrimView.setOnTouchListener(null);
         }
         hoverReleaseListener = null;
+        removeHoverItemTouchListener();
     }
 
     private void updateHover(int rawX, int rawY) {
+        updateHoveredItem(rawX, rawY);
+        updateHoverAutoScroll(rawX, rawY);
+    }
+
+    private ScrollView hoverScrollView;
+    private int hoverScrollSpeed;
+    private int hoverLastX, hoverLastY;
+    private boolean hoverScrollReady;
+    private final Runnable hoverScrollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (hoverScrollView == null || hoverScrollSpeed == 0 || !hoverScrollView.canScrollVertically(hoverScrollSpeed)) {
+                hoverScrollSpeed = 0;
+                return;
+            }
+            hoverScrollView.scrollBy(0, hoverScrollSpeed);
+            updateHoveredItem(hoverLastX, hoverLastY);
+            hoverScrollView.postOnAnimation(this);
+        }
+    };
+
+    /** Палец у верхнего/нижнего края длинного меню — меню само прокручивается. */
+    private void updateHoverAutoScroll(int rawX, int rawY) {
+        hoverLastX = rawX;
+        hoverLastY = rawY;
+        if (hoverScrollView == null) {
+            hoverScrollView = findScrollView(layout);
+            if (hoverScrollView == null) return;
+        }
+        final ScrollView sv = hoverScrollView;
+        final int[] loc = new int[2];
+        sv.getLocationOnScreen(loc);
+        final int top = loc[1], bottom = loc[1] + sv.getHeight();
+        final int edge = Math.min(dp(56), sv.getHeight() / 4);
+        int speed = 0;
+        final boolean insideX = rawX >= loc[0] && rawX <= loc[0] + sv.getWidth();
+        if (insideX && rawY >= top + edge && rawY <= bottom - edge) {
+            // палец, пришедший от кнопки, сначала пересекает край меню — листать начинаем,
+            // только когда он уже побывал внутри
+            hoverScrollReady = true;
+        }
+        if (hoverScrollReady && insideX && edge > 0) {
+            if (rawY < top + edge && sv.canScrollVertically(-1)) {
+                final float depth = Utilities.clamp01((top + edge - rawY) / (float) edge);
+                speed = -dp(3 + 13 * depth);
+            } else if (rawY > bottom - edge && rawY <= bottom && sv.canScrollVertically(1)) {
+                final float depth = Utilities.clamp01((rawY - (bottom - edge)) / (float) edge);
+                speed = dp(3 + 13 * depth);
+            }
+        }
+        final boolean wasScrolling = hoverScrollSpeed != 0;
+        hoverScrollSpeed = speed;
+        if (speed != 0 && !wasScrolling) {
+            sv.postOnAnimation(hoverScrollRunnable);
+        } else if (speed == 0) {
+            sv.removeCallbacks(hoverScrollRunnable);
+        }
+    }
+
+    private void stopHoverAutoScroll() {
+        hoverScrollSpeed = 0;
+        hoverScrollReady = false;
+        if (hoverScrollView != null) {
+            hoverScrollView.removeCallbacks(hoverScrollRunnable);
+        }
+    }
+
+    private static ScrollView findScrollView(View root) {
+        if (root instanceof ScrollView) return (ScrollView) root;
+        if (root instanceof ViewGroup) {
+            final ViewGroup vg = (ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                final ScrollView sv = findScrollView(vg.getChildAt(i));
+                if (sv != null) return sv;
+            }
+        }
+        return null;
+    }
+
+    private void updateHoveredItem(int rawX, int rawY) {
         View hit = findItemAt(layout, rawX, rawY);
         if (hit != hoveredItem) {
             if (hoveredItem != null) {
@@ -1892,7 +2319,8 @@ public class ItemOptions {
     }
 
     private void releaseHover(int rawX, int rawY) {
-        updateHover(rawX, rawY);
+        stopHoverAutoScroll();
+        updateHoveredItem(rawX, rawY);
         if (hoveredItem != null) {
             View target = hoveredItem;
             hoveredItem = null;
@@ -1909,6 +2337,7 @@ public class ItemOptions {
     }
 
     private void cancelHover() {
+        stopHoverAutoScroll();
         if (hoveredItem != null) {
             hoveredItem.setPressed(false);
             hoveredItem = null;
@@ -2235,8 +2664,8 @@ public class ItemOptions {
         if (canAddNewAlbum && onAlbumAdd != null) {
             final ActionBarMenuSubItem subitem = new ActionBarMenuSubItem(options.getContext(), 2, false, false, options.resourcesProvider);
             subitem.setPadding(dp(18), 0, dp(18), 0);
-            subitem.setColors(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, options.resourcesProvider), Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon, options.resourcesProvider));
-            subitem.setSelectorColor(Theme.multAlpha(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, options.resourcesProvider), .12f));
+            subitem.setColorKeys(Theme.key_actionBarDefaultSubmenuItem, Theme.key_actionBarDefaultSubmenuItemIcon);
+            subitem.setSelectorColorKey(Theme.key_actionBarDefaultSubmenuItem, .12f);
             subitem.setTextAndIcon(getString(R.string.StoriesAlbumNewAlbum), R.drawable.menu_album_add);
             subitem.setOnClickListener(v -> {
                 onAlbumAdd.run();
@@ -2251,8 +2680,8 @@ public class ItemOptions {
             final ActionBarMenuSubItem subitem = new ActionBarMenuSubItem(options.getContext(), 2, false, false, options.resourcesProvider);
             subitem.setChecked(checked);
             subitem.setPadding(dp(18), 0, dp(18), 0);
-            subitem.setColors(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, options.resourcesProvider), Theme.getColor(Theme.key_actionBarDefaultSubmenuItemIcon, options.resourcesProvider));
-            subitem.setSelectorColor(Theme.multAlpha(Theme.getColor(Theme.key_actionBarDefaultSubmenuItem, options.resourcesProvider), .12f));
+            subitem.setColorKeys(Theme.key_actionBarDefaultSubmenuItem, Theme.key_actionBarDefaultSubmenuItemIcon);
+            subitem.setSelectorColorKey(Theme.key_actionBarDefaultSubmenuItem, .12f);
             if (album.icon_photo != null && album.icon_photo.sizes != null) {
                 TLRPC.PhotoSize currentPhotoObjectThumb = FileLoader.getClosestPhotoSizeWithSize(album.icon_photo.sizes, 50);
                 TLRPC.PhotoSize currentPhotoObject = FileLoader.getClosestPhotoSizeWithSize(album.icon_photo.sizes, dp(24), false, currentPhotoObjectThumb, true);

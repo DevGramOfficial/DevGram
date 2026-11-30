@@ -60,6 +60,23 @@ public class DevGramStreaks {
         return Long.toString(dialogId);
     }
 
+    // Правило RTDB на /streaks требует auth != null (и на чтение, и на запись) — раньше сюда
+    // ходили вообще без токена, поэтому ЛЮБАЯ запись всегда отклонялась сервером (401,
+    // молча проглатывалось в httpSend), а чтение было полностью открыто кому угодно без
+    // приложения. Анонимный Firebase-токен уже есть в DevGramPlugins (используется для
+    // отзывов/жалоб на плагины) — переиспользуем его здесь же.
+    private static String withAuth(String url) {
+        try {
+            String token = DevGramPlugins.firebaseAnonToken();
+            if (token == null || token.isEmpty()) {
+                return url;
+            }
+            return url + (url.contains("?") ? "&" : "?") + "auth=" + java.net.URLEncoder.encode(token, "UTF-8");
+        } catch (Throwable e) {
+            return url;
+        }
+    }
+
     // Подпись по тапу на огонёк.
     public static CharSequence streakText(CharSequence name, int count) {
         if (name == null) {
@@ -184,7 +201,7 @@ public class DevGramStreaks {
                 } catch (Throwable e) {
                     continue;
                 }
-                String otherJson = httpSend("GET", RTDB_BASE + "/streaks/" + dialogId + "/" + myId + ".json", null);
+                String otherJson = httpSend("GET", withAuth(RTDB_BASE + "/streaks/" + dialogId + "/" + myId + ".json"), null);
                 if (otherJson == null) {
                     continue;
                 }
@@ -214,7 +231,7 @@ public class DevGramStreaks {
                     any = true;
                     final String mm = merged;
                     final long did = dialogId;
-                    httpSend("PUT", RTDB_BASE + "/streaks/" + myId + "/" + did + ".json", "\"" + mm + "\"");
+                    httpSend("PUT", withAuth(RTDB_BASE + "/streaks/" + myId + "/" + did + ".json"), "\"" + mm + "\"");
                 }
             }
             if (any) {
@@ -244,12 +261,12 @@ public class DevGramStreaks {
     // GET облачного состояния -> синхронизируем кэш (в т.ч. УДАЛЯЕМ серии, которых больше нет
     // в облаке) -> проверка потерянных огоньков.
     private static void doSync() {
-        Utilities.globalQueue.postRunnable(() -> {
+        DevGramNetworkQueue.postRunnable(() -> {
             long myId = UserConfig.getInstance(UserConfig.selectedAccount).getClientUserId();
             if (myId == 0) {
                 return;
             }
-            String json = httpSend("GET", RTDB_BASE + "/streaks/" + myId + ".json", null);
+            String json = httpSend("GET", withAuth(RTDB_BASE + "/streaks/" + myId + ".json"), null);
             if (json == null) {
                 return; // сетевая ошибка — кэш не трогаем
             }
@@ -274,6 +291,7 @@ public class DevGramStreaks {
             // только если оно реально свежее (см. cmpFresh: по streakDay, streak, day, out+in).
             try {
                 final long myIdF = myId;
+                final int tnow = today();
                 SharedPreferences.Editor ed = p.edit();
                 // 1) облачные записи -> кэш, но не затираем более свежее локальное
                 if (obj != null) {
@@ -288,7 +306,11 @@ public class DevGramStreaks {
                         }
                     }
                 }
-                // 2) локальные серии, которых нет в облаке -> НЕ удаляем, а до-заливаем
+                // 2) локальные серии, которых нет в облаке. Если серия ещё живая/восстановимая —
+                // «ключа нет» значит PUT не долетел, до-заливаем (self-heal, как раньше). Если же
+                // серия уже НАВСЕГДА мертва (isDeadForever) — значит её удалили как мусор (см.
+                // purgeDeadStreak), и «ключа нет» — это ожидаемо: просто подчищаем и локальную
+                // копию, а не воскрешаем её обратно в облако.
                 for (String existing : new java.util.ArrayList<>(p.getAll().keySet())) {
                     if (existing.indexOf('_') >= 0 || "lastRefresh".equals(existing)) {
                         continue; // мета-ключи (_r/_notified/_reminded, lastRefresh) не трогаем
@@ -296,7 +318,11 @@ public class DevGramStreaks {
                     if (obj == null || !obj.has(existing)) {
                         String lv = p.getString(existing, null);
                         if (lv != null && lv.split(",").length >= 5) {
-                            repushCloud(myIdF, existing, lv);
+                            if (isDeadForever(lv, tnow)) {
+                                ed.remove(existing).remove(existing + "_notified").remove(existing + "_reminded");
+                            } else {
+                                repushCloud(myIdF, existing, lv);
+                            }
                         }
                     }
                 }
@@ -317,8 +343,39 @@ public class DevGramStreaks {
     // Дозалить локальное состояние серии в облако (self-heal, когда push из onMessage не долетел
     // или локальное новее). Fire-and-forget в фоне.
     private static void repushCloud(long myId, String dialogKey, String state) {
-        Utilities.globalQueue.postRunnable(() ->
-                httpSend("PUT", RTDB_BASE + "/streaks/" + myId + "/" + dialogKey + ".json", "\"" + state + "\""));
+        DevGramNetworkQueue.postRunnable(() ->
+                httpSend("PUT", withAuth(RTDB_BASE + "/streaks/" + myId + "/" + dialogKey + ".json"), "\"" + state + "\""));
+    }
+
+    // Серия НАВСЕГДА мертва (не просто «сегодня ещё не продлена», а окончательно, без шанса на
+    // восстановление): цепочка порвана (streakDay < t-1) и либо она никогда не доходила до
+    // показа (streak < MIN_SHOWN), либо истекло окно восстановления (7 дней), либо кончились
+    // попытки восстановления. Для такой записи хранить состояние в облаке больше незачем.
+    private static boolean isDeadForever(String state, int t) {
+        try {
+            String[] a = state.split(",");
+            int streak = Integer.parseInt(a[3]);
+            int streakDay = Integer.parseInt(a[4]);
+            int restores = a.length > 5 ? Integer.parseInt(a[5]) : 0;
+            return streakDay < t - 1 && (streak < MIN_SHOWN || streakDay < t - 7 || restores >= MAX_RESTORES);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    // Стереть навсегда мёртвую серию: и локальный кэш, и облачную запись (иначе она бесполезно
+    // занимает место в Firebase). Вызывается только для isDeadForever() — живые и восстановимые
+    // серии никогда не трогаем (см. комментарий в doSync).
+    private static void purgeDeadStreak(int account, long dialogId, String key) {
+        SharedPreferences p = prefs();
+        if (p != null) {
+            p.edit().remove(key).remove(key + "_notified").remove(key + "_reminded").apply();
+        }
+        long myId = UserConfig.getInstance(account).getClientUserId();
+        if (myId != 0) {
+            DevGramNetworkQueue.postRunnable(() ->
+                    httpSend("DELETE", withAuth(RTDB_BASE + "/streaks/" + myId + "/" + dialogId + ".json"), null));
+        }
     }
 
     // «Свежесть» состояния серии для слияния кэш<->облако. Возвращает >0 если a свежее b, <0 если
@@ -401,8 +458,8 @@ public class DevGramStreaks {
         p.edit().putString(key(dialogId), newState).apply();
         // пишем в облако (под своим id)
         long myId = UserConfig.getInstance(accountId).getClientUserId();
-        Utilities.globalQueue.postRunnable(() ->
-                httpSend("PUT", RTDB_BASE + "/streaks/" + myId + "/" + dialogId + ".json", "\"" + newState + "\""));
+        DevGramNetworkQueue.postRunnable(() ->
+                httpSend("PUT", withAuth(RTDB_BASE + "/streaks/" + myId + "/" + dialogId + ".json"), "\"" + newState + "\""));
         if (streakChanged) {
             AndroidUtilities.runOnUIThread(() ->
                     NotificationCenter.getInstance(accountId).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME));
@@ -544,6 +601,10 @@ public class DevGramStreaks {
                     }
                     p.edit().putInt(dialogId + "_notified", streakDay).apply();
                     notifyLost(account, dialogId, streak);
+                } else if (isDeadForever((String) e.getValue(), t)) {
+                    // огонёк навсегда потух (0 и без шанса на восстановление) — незачем зря
+                    // занимать место в облаке и в локальном кэше, стираем запись целиком.
+                    purgeDeadStreak(account, dialogId, k);
                 }
             } catch (Throwable ignore) {
             }
@@ -570,7 +631,7 @@ public class DevGramStreaks {
             String text = "Твой огонёк с " + name + " (" + streak + " 🔥) потерян из-за неактивности."
                     + (canRestore ? "" : " Восстановления закончились.");
             NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, channelId)
-                    .setSmallIcon(R.drawable.notification)
+                    .setSmallIcon(org.telegram.messenger.devgram.icons.IconManager.INSTANCE.notificationIcon())
                     .setContentTitle("Огонёк потерян 🔥")
                     .setContentText(text)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
@@ -612,8 +673,8 @@ public class DevGramStreaks {
             String newState = t + ",0,0," + streak + "," + t + "," + (used + 1);
             p.edit().putString(key(dialogId), newState).apply();
             long myId = UserConfig.getInstance(account).getClientUserId();
-            Utilities.globalQueue.postRunnable(() ->
-                    httpSend("PUT", RTDB_BASE + "/streaks/" + myId + "/" + dialogId + ".json", "\"" + newState + "\""));
+            DevGramNetworkQueue.postRunnable(() ->
+                    httpSend("PUT", withAuth(RTDB_BASE + "/streaks/" + myId + "/" + dialogId + ".json"), "\"" + newState + "\""));
             AndroidUtilities.runOnUIThread(() ->
                     NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.updateInterfaces, MessagesController.UPDATE_MASK_NAME));
         } catch (Throwable ignore) {
@@ -699,7 +760,7 @@ public class DevGramStreaks {
             }
             String text = "Серия с " + name + " (" + streak + " 🔥) прервётся через ~" + hoursLeft + " ч. Напиши, чтобы не потерять!";
             NotificationCompat.Builder b = new NotificationCompat.Builder(ctx, channelId)
-                    .setSmallIcon(R.drawable.notification)
+                    .setSmallIcon(org.telegram.messenger.devgram.icons.IconManager.INSTANCE.notificationIcon())
                     .setContentTitle("Не дай серии прерваться 🔥")
                     .setContentText(text)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(text))

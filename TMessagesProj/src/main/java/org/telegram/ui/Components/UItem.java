@@ -118,6 +118,14 @@ public class UItem extends AdapterWithDiffUtils.Item {
         i.intValue = heightDp;
         return i;
     }
+
+    /** A Cherrygram-style preview row which keeps the settings section background. */
+    public static UItem asCustomWithBackground(View view, int heightDp) {
+        UItem i = new UItem(UniversalAdapter.VIEW_TYPE_CUSTOM_WITH_BACKGROUND, false);
+        i.view = view;
+        i.intValue = heightDp;
+        return i;
+    }
     public static UItem asCustomShadow(View view, int heightDp) {
         UItem i = new UItem(UniversalAdapter.VIEW_TYPE_CUSTOM_SHADOW, false);
         i.view = view;
@@ -127,6 +135,16 @@ public class UItem extends AdapterWithDiffUtils.Item {
 
     public static UItem asFullyCustom(View view) {
         UItem i = new UItem(UniversalAdapter.VIEW_TYPE_FULLY_CUSTOM, false);
+        i.view = view;
+        return i;
+    }
+
+    /**
+     * Adds a custom item whose wrapper always has the full measured height of its RecyclerView.
+     * Unlike asFullscreenCustom(), this method never subtracts ActionBar, inset or padding values.
+     */
+    public static UItem asViewportCustom(View view) {
+        UItem i = new UItem(UniversalAdapter.VIEW_TYPE_VIEWPORT_CUSTOM, false);
         i.view = view;
         return i;
     }
@@ -229,6 +247,14 @@ public class UItem extends AdapterWithDiffUtils.Item {
         UItem i = new UItem(UniversalAdapter.VIEW_TYPE_TEXT, false);
         i.id = id;
         i.text = text;
+        return i;
+    }
+
+    public static UItem asButtonLoadingValue(int id, CharSequence text) {
+        UItem i = new UItem(UniversalAdapter.VIEW_TYPE_TEXT, false);
+        i.id = id;
+        i.text = text;
+        i.locked = true;
         return i;
     }
 
@@ -347,6 +373,16 @@ public class UItem extends AdapterWithDiffUtils.Item {
         return i;
     }
 
+    /** Two-line switch with a leading icon, used by DevGram's primary settings. */
+    public static UItem asIconButtonCheck(int id, int iconResId, CharSequence text, CharSequence subtext) {
+        UItem i = new UItem(UniversalAdapter.VIEW_TYPE_ICON_TEXT_CHECK, false);
+        i.id = id;
+        i.iconResId = iconResId;
+        i.text = text;
+        i.subtext = subtext;
+        return i;
+    }
+
     public static UItem asShadow(CharSequence text) {
         UItem i = new UItem(UniversalAdapter.VIEW_TYPE_SHADOW, false);
         i.text = text;
@@ -404,6 +440,20 @@ public class UItem extends AdapterWithDiffUtils.Item {
         UItem item = new UItem(UniversalAdapter.VIEW_TYPE_USER_ADD, false);
         item.dialogId = dialogId;
         item.textValue = query;
+        return item;
+    }
+
+    public static UItem asSlideView(int id, String[] choices, int chosen, Utilities.Callback<Integer> whenChose) {
+        UItem item = asSlideView(choices, chosen, whenChose);
+        item.id = id;
+        return item;
+    }
+
+    /** Галочка с подписью под заголовком. */
+    public static UItem asCheck(int id, CharSequence text, CharSequence subtext, boolean multiline) {
+        UItem item = asCheck(id, text);
+        item.textValue = subtext;
+        item.multiline = multiline;
         return item;
     }
 
@@ -915,6 +965,15 @@ public class UItem extends AdapterWithDiffUtils.Item {
 
     private static LongSparseArray<UItemFactory<?>> factories;
     private static HashMap<Class<? extends UItemFactory<?>>, UItemFactory<?>> factoryInstances;
+
+    /** Hides the switch while keeping the expandable row and its disclosure arrow. */
+    public boolean checkboxHidden;
+
+    public UItem hideCheckbox(boolean hidden) {
+        checkboxHidden = hidden;
+        return this;
+    }
+
     public static UItemFactory<?> findFactory(int viewType) {
         if (factories == null) return null;
         return factories.get(viewType);

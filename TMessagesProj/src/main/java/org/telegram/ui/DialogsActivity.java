@@ -52,6 +52,7 @@ import android.graphics.drawable.ShapeDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Parcelable;
 import android.provider.Settings;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
@@ -86,12 +87,13 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.content.ContextCompat;
 import androidx.core.graphics.ColorUtils;
+import androidx.core.graphics.Insets;
 import androidx.core.math.MathUtils;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.ItemTouchHelper;
 import androidx.recyclerview.widget.LinearLayoutManager;
-import androidx.recyclerview.widget.LinearSmoothScrollerCustom;
+import org.telegram.ui.recyclerview.LinearSmoothScrollerCustom;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.viewpager.widget.ViewPager;
 
@@ -217,6 +219,7 @@ import org.telegram.ui.Stars.StarsController;
 import org.telegram.ui.Stars.StarsIntroActivity;
 import org.telegram.ui.Stories.StealthModeAlert;
 import org.telegram.ui.Stories.recorder.ButtonWithCounterView;
+import org.telegram.ui.Wallet.WalletActivity;
 import org.telegram.ui.bots.BotWebViewSheet;
 import org.telegram.ui.Components.Bulletin;
 import org.telegram.ui.Components.BulletinFactory;
@@ -376,6 +379,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         private int archivePullViewState;
         private FlickerLoadingView progressView;
         private int lastItemsCount;
+        private boolean restoringScrollState;
         private DialogsItemAnimator dialogsItemAnimator;
         private RecyclerItemsEnterAnimator recyclerItemsEnterAnimator;
 
@@ -396,7 +400,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         boolean updating;
 
         Runnable saveScrollPositionRunnable = () -> {
-            if (listView != null && listView.getScrollState() == RecyclerView.SCROLL_STATE_IDLE && listView.getChildCount() > 0 && listView.getLayoutManager() != null) {
+            if (!restoringScrollState && listView != null && listView.getScrollState() == RecyclerView.SCROLL_STATE_IDLE && listView.getChildCount() > 0 && listView.getLayoutManager() != null) {
                 boolean hasHiddenArchive = dialogsType == DIALOGS_TYPE_DEFAULT && hasHiddenArchive() && archivePullViewState == ARCHIVE_ITEM_STATE_HIDDEN;
                 float tabsTranslation = scrollYOffset;
                 LinearLayoutManager layoutManager = ((LinearLayoutManager) listView.getLayoutManager());
@@ -436,6 +440,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             listView.updateDialogsOnNextDraw = true;
             updating = false;
             listView.invalidate();
+            listView.scheduleInitialLayoutCheck();
         };
 
         @Override
@@ -502,11 +507,15 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     private float contactsAlpha = 1f;
     private ValueAnimator contactsAlphaAnimator;
     private ViewPage[] viewPages;
+    private int savedFolderStableId = -1;
+    private Parcelable savedDialogsScrollState;
     private ActionBarMenuItem passcodeItem;
     private ActionBarMenuItem downloadsItem;
     private DownloadProgressIcon downloadProgressIcon;
     private boolean downloadsItemVisible;
     public ActionBarMenuItem searchItem;
+    private TextView swiftgramEditButton;
+    private ActionBarMenuItem swiftgramComposeItem;
     private ActionBarMenuItem optionsItem;
     private ActionBarMenuItem speedItem;
     public static boolean switchingTheme;
@@ -518,6 +527,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     private HintView2 forkTitleHint;
     private boolean canShowStoryHint;
     private boolean storyHintShown;
+    private org.telegram.ui.Components.DevGramNoticeBell devgramNoticeBell;
     private FragmentFloatingButton floatingButton3;
     private FragmentFloatingButton floatingButtonStories;
     private ButtonWithCounterView addChatsToCommunityButton;
@@ -546,6 +556,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
     public boolean isReplyTo, isQuote;
     public long replyMessageAuthor;
+    public long replyChannelDirect;
     public long forwardOriginalChannel;
     private int initialDialogsType;
 
@@ -687,6 +698,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     public boolean notify = true;
     public int scheduleDate;
     public int scheduleRepeatPeriod;
+    public boolean forceDocument;
 
     private int canReadCount;
     private int canPinCount;
@@ -1129,7 +1141,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     blurredView.draw(canvas);
                 }
             }
-            if (!hasMainTabs) {
+            if (!hasMainTabs && communityId == 0) {
                 AndroidUtilities.drawNavigationBarProtection(canvas, this, getThemedColor(Theme.key_windowBackgroundWhite), navigationBarHeight);
             }
             wasDrawn = true;
@@ -1242,6 +1254,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             int keyboardSize = measureKeyboardHeight();
             setBottomClip(paddingBottom);
 
+            final int W = getMeasuredWidth();
+            final int H = getMeasuredHeight();
+
             for (int i = 0; i < count; i++) {
                 final View child = getChildAt(i);
                 if (child == null || child.getVisibility() == GONE) {
@@ -1265,10 +1280,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
                 switch (absoluteGravity & Gravity.HORIZONTAL_GRAVITY_MASK) {
                     case Gravity.CENTER_HORIZONTAL:
-                        childLeft = (r - l - width) / 2 + lp.leftMargin - lp.rightMargin;
+                        childLeft = (W - width) / 2 + lp.leftMargin - lp.rightMargin;
                         break;
                     case Gravity.RIGHT:
-                        childLeft = r - width - lp.rightMargin;
+                        childLeft = W - width - lp.rightMargin;
                         break;
                     case Gravity.LEFT:
                     default:
@@ -1280,10 +1295,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                         childTop = lp.topMargin + getPaddingTop();
                         break;
                     case Gravity.CENTER_VERTICAL:
-                        childTop = ((b - paddingBottom) - t - height) / 2 + lp.topMargin - lp.bottomMargin;
+                        childTop = ((H - paddingBottom) - height) / 2 + lp.topMargin - lp.bottomMargin;
                         break;
                     case Gravity.BOTTOM:
-                        childTop = ((b - paddingBottom) - t) - height - lp.bottomMargin;
+                        childTop = ((H - paddingBottom)) - height - lp.bottomMargin;
                         break;
                     default:
                         childTop = lp.topMargin;
@@ -1714,6 +1729,45 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         private int lastTop;
         private int lastListPadding;
         private float rightFragmentOpenedProgress;
+        private RecyclerView.Adapter observedInitialLayoutAdapter;
+        private boolean initialLayoutCheckPosted;
+        private int initialLayoutRetryCount;
+        private int initialLayoutConfirmedItemCount = -1;
+        private ViewTreeObserver.OnGlobalLayoutListener initialLayoutGlobalListener;
+
+        private final RecyclerView.AdapterDataObserver initialLayoutObserver = new RecyclerView.AdapterDataObserver() {
+            @Override
+            public void onChanged() {
+                scheduleInitialLayoutCheck();
+            }
+
+            @Override
+            public void onItemRangeChanged(int positionStart, int itemCount) {
+                scheduleInitialLayoutCheck();
+            }
+
+            @Override
+            public void onItemRangeChanged(int positionStart, int itemCount, Object payload) {
+                scheduleInitialLayoutCheck();
+            }
+
+            @Override
+            public void onItemRangeInserted(int positionStart, int itemCount) {
+                scheduleInitialLayoutCheck();
+            }
+
+            @Override
+            public void onItemRangeRemoved(int positionStart, int itemCount) {
+                scheduleInitialLayoutCheck();
+            }
+
+            @Override
+            public void onItemRangeMoved(int fromPosition, int toPosition, int itemCount) {
+                scheduleInitialLayoutCheck();
+            }
+        };
+
+        private final Runnable initialLayoutCheckRunnable = this::ensureInitialLayout;
 
         Paint paint = new Paint();
         RectF rectF = new RectF();
@@ -1731,6 +1785,153 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             super(context);
             parentPage = page;
             additionalClipBottom = dp(200);
+        }
+
+        private void scheduleInitialLayoutCheck() {
+            if (initialLayoutCheckPosted) {
+                return;
+            }
+            initialLayoutCheckPosted = true;
+            postOnAnimation(initialLayoutCheckRunnable);
+        }
+
+        private void ensureInitialLayout() {
+            initialLayoutCheckPosted = false;
+            RecyclerView.Adapter adapter = getAdapter();
+            if (adapter == null || adapter.getItemCount() == 0 || !isAttachedToWindow()) {
+                return;
+            }
+
+            if (getVisibility() != VISIBLE) {
+                // The inactive folder page sits GONE until swiped to, so it never gets real
+                // bounds while hidden - retrying here would just spin forever. Whatever makes it
+                // visible again (folder switch, adapter rebind) re-triggers this check on its own.
+                initialLayoutRetryCount = 0;
+                return;
+            }
+
+            if (getWidth() == 0 || getHeight() == 0 || isComputingLayout()) {
+                retryInitialLayoutCheck();
+                return;
+            }
+
+            int itemCount = adapter.getItemCount();
+            boolean hasVisiblePosition = parentPage.layoutManager != null
+                    && parentPage.layoutManager.findFirstVisibleItemPosition() != RecyclerView.NO_POSITION;
+            // A lone "loading" placeholder row satisfies childCount!=0/hasVisiblePosition just as
+            // well as a real dialog cell does, so this check used to report "already-ok" the
+            // moment that placeholder appeared and never look again - even after the adapter
+            // later grew from that single placeholder item to the real (e.g. 106-item) dialog
+            // list, since the stale placeholder child was still sitting there satisfying the
+            // check. Comparing against the item count we last actually confirmed a layout for
+            // makes sure a later data load re-triggers the forced pass below instead of being
+            // silently swallowed by this early return.
+            if (getChildCount() != 0 && hasVisiblePosition && initialLayoutConfirmedItemCount == itemCount) {
+                initialLayoutRetryCount = 0;
+                removeInitialLayoutGlobalListener();
+                return;
+            }
+
+            // Samsung's Android 16 build can leave RecyclerView with a populated adapter but no
+            // children after the loading row is replaced. Consuming adapter updates from the
+            // observer catches every update path, unlike the dialogs update runnable alone.
+            scrollBy(0, 0);
+
+            // scrollBy(0, 0) alone isn't enough: watchdog logs showed onMeasure() itself simply
+            // not running during this window at all - firstLayout stayed true and layoutReq
+            // stayed true no matter how long we waited, even well after dialogsLoaded flipped to
+            // true, meaning the hidden-archive scroll-restoration code (and the firstLayout=false
+            // flip that depends on it) never got a chance to execute, fixed offset or not. Gating
+            // this forced pass on getChildCount()==0 turned out to be the wrong condition: by the
+            // time the adapter grows to the real dialog list, children are usually already
+            // populated (scrollBy(0, 0) above handles that on its own), so that check was false
+            // and this whole block silently never ran, even though isLayoutRequested() was still
+            // stuck true (same signal used for the ActionBar title below) - meaning onMeasure()
+            // itself never got a chance to run, and the archive-skip anchoring fix inside it never
+            // got a chance to apply. Trigger this forced pass on that stuck layout request
+            // instead, so it fires whenever it's actually needed rather than only when the list
+            // happens to be completely empty.
+            if ((getChildCount() == 0 || isLayoutRequested()) && !isComputingLayout()) {
+                try {
+                    requestLayout();
+                    forceLayout();
+                    measure(
+                            View.MeasureSpec.makeMeasureSpec(getWidth(), View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(getHeight(), View.MeasureSpec.EXACTLY));
+                    layout(getLeft(), getTop(), getRight(), getBottom());
+                } catch (Throwable ignored) {
+                }
+            }
+
+            // The ActionBar title (e.g. the "DevGram" wordmark) can get stuck the same way
+            // during this same cold-start data transition: something calls requestLayout() on
+            // it but the traversal that would actually honor that request never runs, leaving
+            // the title collapsed to 0x0 (isLayoutRequested() stays true, isLaidOut() stays
+            // false) until some unrelated navigation forces a fresh traversal. Forcing a
+            // synchronous remeasure+layout at its own already-correct bounds resolves it
+            // immediately instead of waiting on that navigation - and since this isn't
+            // DialogsRecyclerView's own onMeasure(), it can't re-trigger the archive-scroll bug
+            // above.
+            if (actionBar != null && actionBar.getWidth() > 0 && actionBar.getHeight() > 0 && actionBar.isLayoutRequested()) {
+                try {
+                    actionBar.requestLayout();
+                    actionBar.forceLayout();
+                    actionBar.measure(
+                            View.MeasureSpec.makeMeasureSpec(actionBar.getWidth(), View.MeasureSpec.EXACTLY),
+                            View.MeasureSpec.makeMeasureSpec(actionBar.getHeight(), View.MeasureSpec.EXACTLY));
+                    actionBar.layout(actionBar.getLeft(), actionBar.getTop(), actionBar.getRight(), actionBar.getBottom());
+                } catch (Throwable ignored) {
+                }
+            }
+
+            postInvalidateOnAnimation();
+            parentPage.postInvalidateOnAnimation();
+            if (fragmentView != null) {
+                fragmentView.postInvalidateOnAnimation();
+            }
+
+            hasVisiblePosition = parentPage.layoutManager != null
+                    && parentPage.layoutManager.findFirstVisibleItemPosition() != RecyclerView.NO_POSITION;
+            if (getChildCount() == 0 || !hasVisiblePosition) {
+                retryInitialLayoutCheck();
+            } else {
+                initialLayoutRetryCount = 0;
+                initialLayoutConfirmedItemCount = itemCount;
+                removeInitialLayoutGlobalListener();
+            }
+        }
+
+        private void retryInitialLayoutCheck() {
+            // No hard attempt cap: on cold start, the glass tab bar/blur rendering can push the
+            // parent traversal that finally gives this view real bounds well past a short fixed
+            // budget, which used to make the retries give up before anything ever laid the list
+            // out (the screen then stayed blank until the first touch forced a full traversal).
+            // The delay is still capped per step to avoid spamming postDelayed too aggressively,
+            // and the global layout listener below catches the real fix as soon as it happens
+            // instead of waiting out the delay.
+            if (!initialLayoutCheckPosted) {
+                initialLayoutCheckPosted = true;
+                postDelayed(initialLayoutCheckRunnable, Math.min(++initialLayoutRetryCount, 10) * 32L);
+            }
+            installInitialLayoutGlobalListener();
+        }
+
+        private void installInitialLayoutGlobalListener() {
+            if (initialLayoutGlobalListener != null || !isAttachedToWindow()) {
+                return;
+            }
+            initialLayoutGlobalListener = this::scheduleInitialLayoutCheck;
+            getViewTreeObserver().addOnGlobalLayoutListener(initialLayoutGlobalListener);
+        }
+
+        private void removeInitialLayoutGlobalListener() {
+            if (initialLayoutGlobalListener == null) {
+                return;
+            }
+            if (getViewTreeObserver().isAlive()) {
+                getViewTreeObserver().removeOnGlobalLayoutListener(initialLayoutGlobalListener);
+            }
+            initialLayoutGlobalListener = null;
         }
 
         public void prepareSelectorForAnimation() {
@@ -2038,32 +2239,67 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
 
         @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            initialLayoutCheckPosted = false;
+            initialLayoutRetryCount = 0;
+            initialLayoutConfirmedItemCount = -1;
+            scheduleInitialLayoutCheck();
+        }
+
+        @Override
         protected void onDetachedFromWindow() {
+            removeCallbacks(initialLayoutCheckRunnable);
+            initialLayoutCheckPosted = false;
+            removeInitialLayoutGlobalListener();
             super.onDetachedFromWindow();
         }
 
         @Override
         public void setAdapter(RecyclerView.Adapter adapter) {
+            if (observedInitialLayoutAdapter != null) {
+                observedInitialLayoutAdapter.unregisterAdapterDataObserver(initialLayoutObserver);
+            }
             super.setAdapter(adapter);
+            observedInitialLayoutAdapter = adapter;
+            if (observedInitialLayoutAdapter != null) {
+                observedInitialLayoutAdapter.registerAdapterDataObserver(initialLayoutObserver);
+            }
             firstLayout = true;
+            initialLayoutRetryCount = 0;
+            initialLayoutConfirmedItemCount = -1;
+            scheduleInitialLayoutCheck();
         }
 
         @Override
         protected void onMeasure(int widthSpec, int heightSpec) {
             int t = 0;
             int pos = parentPage.layoutManager.findFirstVisibleItemPosition();
-            if (pos != RecyclerView.NO_POSITION && parentPage.itemTouchhelper.isIdle() && !parentPage.layoutManager.hasPendingScrollPosition() && parentPage.listView.getScrollState() != RecyclerView.SCROLL_STATE_DRAGGING) {
+            if (!parentPage.restoringScrollState && pos != RecyclerView.NO_POSITION && parentPage.itemTouchhelper.isIdle() && !parentPage.layoutManager.hasPendingScrollPosition() && parentPage.listView.getScrollState() != RecyclerView.SCROLL_STATE_DRAGGING) {
                 RecyclerView.ViewHolder holder = parentPage.listView.findViewHolderForAdapterPosition(pos);
                 if (holder != null) {
                     int top = holder.itemView.getTop();
-                    if (parentPage.dialogsType == DIALOGS_TYPE_DEFAULT && hasHiddenArchive() && parentPage.archivePullViewState == ARCHIVE_ITEM_STATE_HIDDEN) {
-                        pos = Math.max(1, pos);
+                    // pos==0 here can still be the stale pre-data-load holder (e.g. right after
+                    // the adapter grows from the loading placeholder to the real dialog list),
+                    // so its measured top does not describe where position 1 belongs once the
+                    // archive row at position 0 gets skipped below. Reusing that stale top as the
+                    // scroll offset for position 1 left a gap the height of one row above the
+                    // first real chat that only cleared once some other navigation forced a fresh
+                    // layout. Anchoring position 1 at offset 0 instead matches how the list is
+                    // actually supposed to start right under the search bar in that case.
+                    boolean skippingHiddenArchiveRow = pos == 0 && parentPage.dialogsType == DIALOGS_TYPE_DEFAULT
+                            && hasHiddenArchive() && parentPage.archivePullViewState == ARCHIVE_ITEM_STATE_HIDDEN;
+                    int offset = skippingHiddenArchiveRow
+                            ? 0
+                            : (int) (top - lastListPadding + scrollAdditionalOffset + parentPage.pageAdditionalOffset);
+                    if (skippingHiddenArchiveRow) {
+                        pos = 1;
                     }
                     ignoreLayout = true;
-                    parentPage.layoutManager.scrollToPositionWithOffset(pos, (int) (top - lastListPadding + scrollAdditionalOffset + parentPage.pageAdditionalOffset));
+                    parentPage.layoutManager.scrollToPositionWithOffset(pos, offset);
                     ignoreLayout = false;
                 }
-            } else if (pos == RecyclerView.NO_POSITION && firstLayout) {
+            } else if (!parentPage.restoringScrollState && pos == RecyclerView.NO_POSITION && firstLayout) {
                 parentPage.layoutManager.scrollToPositionWithOffset(parentPage.dialogsType == DIALOGS_TYPE_DEFAULT && hasHiddenArchive() ? 1 : 0, (int) scrollYOffset);
             }
 
@@ -2110,7 +2346,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             ignoreLayout = false;
 
             if (firstLayout && getMessagesController().dialogsLoaded) {
-                if (parentPage.dialogsType == DIALOGS_TYPE_DEFAULT && hasHiddenArchive()) {
+                if (!parentPage.restoringScrollState && parentPage.dialogsType == DIALOGS_TYPE_DEFAULT && hasHiddenArchive()) {
                     ignoreLayout = true;
                     LinearLayoutManager layoutManager = (LinearLayoutManager) getLayoutManager();
                     layoutManager.scrollToPositionWithOffset(1, (int) scrollYOffset);
@@ -2203,40 +2439,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                                 } else {
                                     TLRPC.Dialog dialog = getMessagesController().dialogs_dict.get(dialogId);
                                     if (dialog != null) {
-                                        TLRPC.Chat chat = getMessagesController().getChat(-dialogId);
-                                        if (ChatObject.isCommunity(chat)) {
-                                            ArrayList<Long> selectedDialogs = new ArrayList<>();
-                                            selectedDialogs.add(dialogId);
-                                            performSelectedDialogsAction(selectedDialogs, community_ungroup, true, false);
-                                        } else if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ) {
-                                            ArrayList<Long> selectedDialogs = new ArrayList<>();
-                                            selectedDialogs.add(dialogId);
-                                            canReadCount = dialog.unread_count > 0 || dialog.unread_mark ? 1 : 0;
-                                            performSelectedDialogsAction(selectedDialogs, read, true, false);
-                                        } else if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_MUTE) {
-                                            if (!getMessagesController().isDialogMuted(dialogId, 0)) {
-                                                NotificationsController.getInstance(UserConfig.selectedAccount).setDialogNotificationsSettings(dialogId, 0, NotificationsController.SETTING_MUTE_FOREVER);
-                                                if (BulletinFactory.canShowBulletin(DialogsActivity.this)) {
-                                                    BulletinFactory.createMuteBulletin(DialogsActivity.this, NotificationsController.SETTING_MUTE_FOREVER).show();
-                                                }
-                                            } else {
-                                                ArrayList<Long> selectedDialogs = new ArrayList<>();
-                                                selectedDialogs.add(dialogId);
-                                                canMuteCount = MessagesController.getInstance(currentAccount).isDialogMuted(dialogId, 0) ? 0 : 1;
-                                                canUnmuteCount = canMuteCount > 0 ? 0 : 1;
-                                                performSelectedDialogsAction(selectedDialogs, mute, true, false);
-                                            }
-                                        } else if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_PIN) {
-                                            ArrayList<Long> selectedDialogs = new ArrayList<>();
-                                            selectedDialogs.add(dialogId);
-                                            boolean pinned = isDialogPinned(dialog);
-                                            canPinCount = pinned ? 0 : 1;
-                                            performSelectedDialogsAction(selectedDialogs, pin, true, false);
-                                        } else if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_DELETE) {
-                                            ArrayList<Long> selectedDialogs = new ArrayList<>();
-                                            selectedDialogs.add(dialogId);
-                                            performSelectedDialogsAction(selectedDialogs, delete, true, false);
-                                        }
+                                        performSwipeAction(dialogId, dialog);
                                     }
                                 }
                             }
@@ -2464,7 +2667,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     if ((filterTabsView != null && filterTabsView.getVisibility() == View.VISIBLE && SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_FOLDERS) || !allowSwipeDuringCurrentTouch || ((dialogId == getUserConfig().clientUserId || dialogId == 777000 || currentDialogsType == 7 || currentDialogsType == 8) && SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_ARCHIVE) || getMessagesController().isPromoDialog(dialogId, false) && getMessagesController().promoDialogType != MessagesController.PROMO_TYPE_PSA) {
                         return 0;
                     }
-                    boolean canSwipeBack = folderId == 0 && (ChatObject.isCommunity(currentAccount, dialogId) || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_MUTE || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_PIN || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_DELETE) && !rightSlidingDialogContainer.hasFragment();
+                    boolean canSwipeBack = (ChatObject.isCommunity(currentAccount, dialogId) || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_MUTE || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_PIN || SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_DELETE) && !rightSlidingDialogContainer.hasFragment();
                     if (SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ) {
                         MessagesController.DialogFilter filter = null;
                         if (viewPages[0].dialogsType == 7 || viewPages[0].dialogsType == 8) {
@@ -2537,19 +2740,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     return;
                 }
 
-                if (!getMessagesController().isPromoDialog(dialogId, false) && folderId == 0 && SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ) {
-                    ArrayList<Long> selectedDialogs = new ArrayList<>();
-                    selectedDialogs.add(dialogId);
-                    canReadCount = dialog.unread_count > 0 || dialog.unread_mark ? 1 : 0;
-                    performSelectedDialogsAction(selectedDialogs, read, true, false);
-                    return;
-                }
-
-                TLRPC.Chat chat = getMessagesController().getChat(-dialogId);
-                if (ChatObject.isCommunity(chat)) {
-                    ArrayList<Long> selectedDialogs = new ArrayList<>();
-                    selectedDialogs.add(dialogId);
-                    performSelectedDialogsAction(selectedDialogs, community_ungroup, true, false);
+                if (ChatObject.isCommunity(currentAccount, dialogId)
+                    || !getMessagesController().isPromoDialog(dialogId, false)
+                    && SharedConfig.getChatSwipeAction(currentAccount) == SwipeGestureSettingsView.SWIPE_GESTURE_READ) {
+                    performSwipeAction(dialogId, dialog);
                     return;
                 }
 
@@ -2759,7 +2953,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                         }
 
                         if (topicsFragment != null && topicsFragment.getFragmentView() != null && !searching) {
-                            BlurredBackgroundSource source = topicsFragment.getFrostedGlassSource();
+                            org.telegram.utils.glass.source.GlassSource source = topicsFragment.getFrostedGlassSource();
                             if (source != null) {
                                 canvas.save();
                                 canvas.translate(
@@ -2807,7 +3001,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                         }
 
                         if (topicsFragment != null && topicsFragment.getFragmentView() != null && !searching) {
-                            BlurredBackgroundSource source = topicsFragment.getGlassSource();
+                            org.telegram.utils.glass.source.GlassSource source = topicsFragment.getGlassSource();
                             if (source != null) {
                                 canvas.save();
                                 canvas.translate(
@@ -2840,6 +3034,8 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     }
 
     private MainTabsActivityController mainTabsActivityController;
+    private Runnable classicDrawerOpener;
+    public void setClassicDrawerOpener(Runnable opener) { classicDrawerOpener = opener; }
 
     public void setMainTabsActivityController(MainTabsActivityController controller) {
         mainTabsActivityController = controller;
@@ -2847,7 +3043,6 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
 
     private NotificationCenter.ObserversGroup observersGroup;
-    private NotificationCenter.ObserversGroup globalObserversGroup;
 
     @Override
     public boolean onFragmentCreate() {
@@ -2861,6 +3056,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             isQuote = arguments.getBoolean("quote", false);
             isReplyTo = arguments.getBoolean("reply_to", false);
             replyMessageAuthor = arguments.getLong("reply_to_author", 0L);
+            replyChannelDirect = arguments.getLong("reply_to_channel_direct", 0L);
             forwardOriginalChannel = arguments.getLong("forward_into_channel", 0L);
             selectAlertString = arguments.getString("selectAlertString");
             selectAlertStringGroup = arguments.getString("selectAlertStringGroup");
@@ -2908,15 +3104,14 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
 
         observersGroup = getNotificationCenter().createObserversGroup(this);
-        globalObserversGroup = NotificationCenter.getGlobalInstance().createObserversGroup(this);
 
         if (searchString == null) {
             currentConnectionState = getConnectionsManager().getConnectionState();
 
-            globalObserversGroup.add(NotificationCenter.emojiLoaded);
+            observersGroup.addGlobal(NotificationCenter.emojiLoaded);
             if (!onlySelect) {
-                globalObserversGroup.add(NotificationCenter.closeSearchByActiveAction);
-                globalObserversGroup.add(NotificationCenter.proxySettingsChanged);
+                observersGroup.addGlobal(NotificationCenter.closeSearchByActiveAction);
+                observersGroup.addGlobal(NotificationCenter.proxySettingsChanged);
                 observersGroup.add(NotificationCenter.filterSettingsUpdated);
                 observersGroup.add(NotificationCenter.dialogsUnreadCounterChanged);
             }
@@ -2947,7 +3142,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 .add(NotificationCenter.userEmojiStatusUpdated)
                 .add(NotificationCenter.currentUserPremiumStatusChanged);
 
-            globalObserversGroup.add(NotificationCenter.didSetPasscode);
+            observersGroup.addGlobal(NotificationCenter.didSetPasscode);
         }
         observersGroup
             .add(NotificationCenter.messagesDeleted)
@@ -3090,14 +3285,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
     @Override
     public void onFragmentDestroy() {
+        if (devgramNoticeBell != null) { devgramNoticeBell.close(); devgramNoticeBell = null; }
         super.onFragmentDestroy();
         if (observersGroup != null) {
             observersGroup.removeAllObservers();
             observersGroup = null;
-        }
-        if (globalObserversGroup != null) {
-            globalObserversGroup.removeAllObservers();
-            globalObserversGroup = null;
         }
 
         if (commentView != null) {
@@ -3186,12 +3378,14 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             public void showActionMode(boolean animated, View extraView, View showingView, View[] hidingViews, boolean[] hideView, View translationView, int translation) {
                 super.showActionMode(animated, extraView, showingView, hidingViews, hideView, translationView, translation);
                 animatorActionModeVisible.setValue(true, animated);
+                updateSwiftgramEditButton(true);
             }
 
             @Override
             public void hideActionMode() {
                 super.hideActionMode();
                 animatorActionModeVisible.setValue(false, true);
+                updateSwiftgramEditButton(false);
             }
         };
         actionBar.setAllowOverlayTitle(true);
@@ -3224,6 +3418,13 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
     @Override
     public View createView(final Context context) {
+        if (mainTabsActivityController != null) {
+            hasMainTabs = !org.telegram.ui.Components.DevGramClassicDesign.enabled();
+            additionNavigationBarHeight = hasMainTabs ? dp(MAIN_TABS_HEIGHT_WITH_MARGINS) : 0;
+            additionFloatingButtonOffset = hasMainTabs ? dp(MAIN_TABS_HEIGHT + MAIN_TABS_MARGIN) : 0;
+        }
+        swiftgramEditButton = null;
+        swiftgramComposeItem = null;
         searching = false;
         searchWas = false;
         wasDrawn = false;
@@ -3242,7 +3443,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         topPanelLayout = null;
 
         ActionBarMenu menu = actionBar.createMenu();
-        menu.setTranslationX(-dp(5));
+        menu.setTranslationX(org.telegram.ui.Components.DevGramClassicDesign.enabled() ? 0 : -dp(5));
         searchItem = menu.addItem(0, R.drawable.outline_header_search).setIsSearchField(true, false);
         searchItem.setOnLongClickListener(v -> {
             Bundle args = new Bundle();
@@ -3481,7 +3682,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             optionsItem = menu.addItem(4, R.drawable.ic_ab_other);
             optionsItem.setContentDescription(LocaleController.getString(R.string.AccDescrMoreOptions));
             optionsItem.setOnLongClickListener(v -> {
-                presentFragment(new SettingsActivity());
+                presentFragment(org.telegram.ui.Components.DevGramClassicDesign.settings(org.telegram.messenger.UserConfig.selectedAccount));
                 return true;
             });
             optionsItem.setOnClickListener(v -> {
@@ -3558,7 +3759,15 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 ssb.setSpan(new ImageSpan(logoDrawable), 0, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 actionBar.setTitle(ssb, statusDrawable);
                 actionBar.setTitle(devgramActionBarTitle());
+                if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) {
+                    org.telegram.ui.ActionBar.MenuDrawable drawerIcon = new org.telegram.ui.ActionBar.MenuDrawable();
+                    drawerIcon.setRoundCap();
+                    actionBar.setBackButtonDrawable(drawerIcon);
+                    actionBar.setBackButtonContentDescription(getString(R.string.AccDescrOpenMenu));
+                    actionBar.setBackgroundColor(getThemedColor(Theme.key_actionBarDefault));
+                }
                 actionBar.setTitleLongClickListener(v -> {
+                    if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) return false;
                     boolean mainTabsHidden = !UserConfig.getInstance(currentAccount).getMainTabsHiddenFork();
                     UserConfig.getInstance(currentAccount).setMainTabsHiddenFork(mainTabsHidden);
                     checkUi_mainTabsVisible();
@@ -3953,6 +4162,8 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                         } else {
                             hideActionMode(true);
                         }
+                    } else if (org.telegram.ui.Components.DevGramClassicDesign.enabled() && classicDrawerOpener != null) {
+                        classicDrawerOpener.run();
                     } else if (onlySelect || folderId != 0 || communityId != 0) {
                         finishFragment();
                     }
@@ -4155,6 +4366,14 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             viewPage.listView.setVerticalScrollBarEnabled(true);
             viewPage.listView.setInstantClick(true);
             viewPage.layoutManager = new LinearLayoutManager(context) {
+
+                @Override
+                public void onLayoutCompleted(RecyclerView.State state) {
+                    super.onLayoutCompleted(state);
+                    if (!state.isPreLayout()) {
+                        viewPage.restoringScrollState = false;
+                    }
+                }
 
                 @Override
                 protected int firstPosition() {
@@ -4755,7 +4974,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         floatingButtonStories = new FragmentFloatingButton(context, resourceProvider, true);
         floatingButtonStories.setContentDescription(getString(R.string.StoryPrivacyButtonPost));
         floatingButtonStories.setImageResource(R.drawable.outline_fab_story_24);
-        floatingButtonStories.setOnClickListener(v -> openStoriesRecorder());
+        floatingButtonStories.setOnClickListener(v -> {
+            if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) openWriteContacts(); else openStoriesRecorder();
+        });
         contentView.addView(floatingButtonStories, FragmentFloatingButton.createSubButtonLayoutParams());
 
         floatingButton3 = new FragmentFloatingButton(context, resourceProvider);
@@ -4779,12 +5000,38 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     AccountFrozenAlert.show(currentAccount);
                     return;
                 }
-                openWriteContacts();
+                if (org.telegram.ui.Components.DevGramClassicDesign.enabled() && getMessagesController().storiesEnabled()) openStoriesRecorder();
+                else openWriteContacts();
             }
         });
 
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist") && !onlySelect
+                && initialDialogsType == DIALOGS_TYPE_DEFAULT && folderId == 0 && communityId == 0) {
+            swiftgramEditButton = new TextView(context);
+            swiftgramEditButton.setText(org.telegram.messenger.DevGramLocale.text("Изм."));
+            swiftgramEditButton.setContentDescription(getString(R.string.Edit));
+            swiftgramEditButton.setTextSize(17);
+            swiftgramEditButton.setTextColor(getThemedColor(Theme.key_actionBarDefaultIcon));
+            swiftgramEditButton.setGravity(Gravity.CENTER);
+            swiftgramEditButton.setPadding(dp(16), 0, dp(16), 0);
+            swiftgramEditButton.setMinWidth(dp(44));
+            swiftgramEditButton.setBackground(iBlur3FactoryLiquidGlass.create(swiftgramEditButton,
+                    BlurredBackgroundProviderImpl.topPanel(resourceProvider)).setRadius(dp(22)));
+            swiftgramEditButton.setOnClickListener(v -> {
+                if (actionBar.isActionModeShowed()) hideActionMode(true);
+                else { showOrUpdateActionMode(0, null); updateVisibleRows(MessagesController.UPDATE_MASK_SELECT_DIALOG); }
+            });
+            actionBar.addView(swiftgramEditButton, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, 44,
+                    Gravity.TOP | Gravity.LEFT, 16, (actionBar.getOccupyStatusBar() ? AndroidUtilities.statusBarHeight / AndroidUtilities.density : 0) + 8, 0, 0));
+            actionBar.setSwiftgramLeadingControl(swiftgramEditButton);
+            swiftgramComposeItem = menu.addItemWithWidth(1599, R.drawable.swiftgram_chrome_compose, dp(44), getString(R.string.NewMessageTitle));
+            swiftgramComposeItem.setOnClickListener(v -> floatingButton3.performClick());
+            contentView.removeView(floatingButton3);
+            contentView.removeView(floatingButtonStories);
+        }
+
         if (!isArchive() && initialDialogsType == DIALOGS_TYPE_DEFAULT) {
-            if (MessagesController.getInstance(currentAccount).getMainSettings().getBoolean("storyhint", true)) {
+            if (swiftgramEditButton == null && MessagesController.getInstance(currentAccount).getMainSettings().getBoolean("storyhint", true)) {
                 storyHint = new HintView2(context, HintView2.DIRECTION_RIGHT)
                         .setRounding(8)
                         .setDuration(8_000)
@@ -4800,7 +5047,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
 
         if (!isArchive() && initialDialogsType == DIALOGS_TYPE_DEFAULT) {
-            if (MessagesController.getGlobalMainSettings().getBoolean("forktitlehint", true)) {
+            if (!org.telegram.ui.Components.DevGramClassicDesign.enabled() && MessagesController.getGlobalMainSettings().getBoolean("forktitlehint", true)) {
                 forkTitleHint = new HintView2(context, HintView2.DIRECTION_TOP)
                     .setRounding(8)
                     .setDuration(15_000)
@@ -4866,7 +5113,6 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     topPanelLayout.setViewVisible(fragmentLocationContextViewWrapper, visibility == VISIBLE);
                 }
             };
-            fragmentLocationContextView.isInsideBubble = true;
             fragmentLocationContextViewWrapper.addView(fragmentLocationContextView);
 
             fragmentContextView = new FragmentContextView(context, this, false) {
@@ -4875,8 +5121,8 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     topPanelLayout.setViewVisible(fragmentContextViewWrapper, visibility == VISIBLE);
                 }
             };
-            fragmentContextView.isInsideBubble = true;
             fragmentContextViewWrapper.addView(fragmentContextView);
+            topPanelLayout.setCallFragmentContextView(fragmentContextView);
 
             dialogsHintCell = new DialogsHintCell(context);
             dialogsHintCell.setBackground(Theme.getSelectorDrawable(false));
@@ -5171,6 +5417,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 if (delegate == null || selectedDialogs.isEmpty()) {
                     return;
                 }
+                forceDocument = false;
                 ArrayList<MessagesStorage.TopicKey> topicKeys = new ArrayList<>();
                 for (int i = 0; i < selectedDialogs.size(); i++) {
                     topicKeys.add(MessagesStorage.TopicKey.of(selectedDialogs.get(i), 0));
@@ -5189,11 +5436,17 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
         if (filterTabsView != null) {
             BlurredBackgroundDrawable filterTabsViewBackground = iBlur3FactoryLiquidGlass.create(filterTabsView, BlurredBackgroundProviderImpl.topPanel(resourceProvider));
-            filterTabsViewBackground.setRadius(dp(18));
-            filterTabsViewBackground.setPadding(dp(6.666f));
+            final boolean swiftgramFolders = org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist");
+            filterTabsViewBackground.setRadius(dp(swiftgramFolders ? 22 : 18));
+            filterTabsViewBackground.setPadding(dp(swiftgramFolders ? 3 : 6.666f));
             filterTabsView.setPadding(0, dp(7), 0, dp(7));
             filterTabsView.setBlurredBackground(filterTabsViewBackground);
-            contentView.addView(filterTabsView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 36 + 7 + 7, Gravity.TOP, 4, 0, 4, 0));
+            contentView.addView(filterTabsView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 36 + 7 + 7, Gravity.TOP, swiftgramFolders ? 16 : 4, 0, swiftgramFolders ? 16 : 4, 0));
+            if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) {
+                filterTabsView.setPadding(0, 0, 0, 0);
+                filterTabsView.setBackgroundColor(getThemedColor(Theme.key_actionBarDefault));
+                filterTabsView.setLayoutParams(LayoutHelper.createFrame(-1, org.telegram.ui.Components.DevGramClassicDesign.FOLDER_TABS_HEIGHT, Gravity.TOP));
+            }
         }
 
         if (fragmentSearchField != null) {
@@ -5355,7 +5608,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             }
         };
         dialogStoriesCell.setActionBar(actionBar);
-        dialogStoriesCell.setMenuItemsOffset(isArchive() ? dp(68) : dpf2(16.66f));
+        dialogStoriesCell.setMenuItemsOffset(isArchive() || org.telegram.ui.Components.DevGramClassicDesign.enabled() ? dp(68) : dpf2(16.66f));
         dialogStoriesCell.allowGlobalUpdates = false;
         dialogStoriesCell.setVisibility(View.GONE);
         animateToHasStories = false;
@@ -5375,7 +5628,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             contentView.addView(animatedStatusView, LayoutHelper.createFrame(20, 20, Gravity.LEFT | Gravity.TOP));
         }
         if (fragmentSearchField != null) {
-            contentView.addView(fragmentSearchField, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.TOP, 7, -2, 7, 0));
+            contentView.addView(fragmentSearchField, org.telegram.ui.Components.DevGramClassicDesign.enabled()
+                    ? LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 56, Gravity.TOP)
+                    : LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 48, Gravity.TOP, 7, -2, 7, 0));
         }
 
 
@@ -5677,6 +5932,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         checkUi_forwardCommentFieldVisible();
         checkUi_searchFieldStyle();
 
+        restoreDialogListState();
         ViewCompat.setOnApplyWindowInsetsListener(fragmentView, this::onApplyWindowInsets);
         return fragmentView;
     }
@@ -5784,7 +6040,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     // но раскрывается до 48dp во время активного поиска (по прогрессу animatorSearchVisible),
     // чтобы поле поиска не ломалось при вводе.
     private int searchFieldHeightPx() {
-        if (MessagesController.getGlobalMainSettings().getBoolean("dg_hideSearchBar", false)) {
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled() || MessagesController.getGlobalMainSettings().getBoolean("dg_hideSearchBar", false)) {
             return (int) (dp(SEARCH_FIELD_HEIGHT) * animatorSearchVisible.getFloatValue());
         }
         return dp(SEARCH_FIELD_HEIGHT);
@@ -5792,6 +6048,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
     // DevGram: «Текст в заголовке» — 0 название приложения, 1 @юзернейм, 2 имя аккаунта, 3 «Чаты»
     private CharSequence devgramActionBarTitle() {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("chatlist")) return getString(R.string.MainTabsChats);
         int mode = MessagesController.getGlobalMainSettings().getInt("dg_actionBarTitle", 0);
         TLRPC.User self = UserConfig.getInstance(currentAccount).getCurrentUser();
         switch (mode) {
@@ -7161,8 +7418,95 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     }
 
     @Override
+    public void clearViews() {
+        // Theme/view rebuilds can discard the hidden home screen while a chat is
+        // open. Keep navigation state outside its views until they are recreated.
+        if (fragmentView != null && viewPages != null && viewPages.length > 0 && viewPages[0] != null) {
+            savedFolderStableId = filterTabsView == null ? 0 : filterTabsView.getCurrentTabStableId();
+            savedDialogsScrollState = viewPages[0].layoutManager.onSaveInstanceState();
+        }
+        super.clearViews();
+    }
+
+    private void restoreDialogListState() {
+        if (savedFolderStableId < 0 || viewPages == null || viewPages.length == 0) {
+            return;
+        }
+        if (savedFolderStableId != 0) {
+            final ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();
+            int selected = -1;
+            for (int i = 0; i < filters.size(); i++) {
+                if (!filters.get(i).isDefault() && filters.get(i).localId == savedFolderStableId && !filters.get(i).locked) {
+                    selected = i;
+                    break;
+                }
+            }
+            if (selected < 0 && !getMessagesController().dialogFiltersLoaded) {
+                return; // Retry when the folder list arrives.
+            }
+            if (selected < 0 || filterTabsView == null || !filterTabsView.selectTabWithStableId(savedFolderStableId)) {
+                savedFolderStableId = -1;
+                savedDialogsScrollState = null;
+                return; // A removed/locked folder must not donate its scroll to All Chats.
+            }
+            viewPages[0].selectedType = selected;
+            switchToCurrentSelectedMode(false);
+        }
+        if (savedDialogsScrollState != null) {
+            // The first-measure/archive shortcuts and diff anchor callback must
+            // not replace LayoutManager's pending saved anchor before layout.
+            viewPages[0].restoringScrollState = true;
+            viewPages[0].layoutManager.onRestoreInstanceState(savedDialogsScrollState);
+        }
+        savedFolderStableId = -1;
+        savedDialogsScrollState = null;
+    }
+
+    private void restoreSelectedDialogFilterOnResume() {
+        if (filterTabsView == null || viewPages == null || viewPages.length == 0
+                || viewPages[0] == null || viewPages[0].dialogsAdapter == null) {
+            return;
+        }
+        final int dialogsType = viewPages[0].dialogsAdapter.getDialogsType();
+        if (dialogsType != DIALOGS_TYPE_FOLDER1 && dialogsType != DIALOGS_TYPE_FOLDER2) {
+            return;
+        }
+        final int stableId = filterTabsView.getCurrentTabStableId();
+        final ArrayList<MessagesController.DialogFilter> filters = getMessagesController().getDialogFilters();
+        for (int i = 0; i < filters.size(); i++) {
+            final MessagesController.DialogFilter filter = filters.get(i);
+            if (filter.localId == stableId) {
+                viewPages[0].selectedType = i;
+                getMessagesController().selectDialogFilter(filter, dialogsType == DIALOGS_TYPE_FOLDER1 ? 0 : 1);
+                break;
+            }
+        }
+    }
+
+    private void refreshDialogPagesOnResume() {
+        if (viewPages == null) {
+            return;
+        }
+        for (final ViewPage page : viewPages) {
+            page.listView.cancelClickRunnables(true);
+            // Wait until the list is attached; updateList keeps the visible row's
+            // offset through the adapter diff instead of rebuilding every row.
+            page.listView.post(() -> {
+                if (isPaused || viewPages == null || page.getParent() == null || page.getVisibility() != View.VISIBLE) {
+                    return;
+                }
+                page.updateList(false);
+            });
+        }
+    }
+
+    @Override
     public void onResume() {
         super.onResume();
+        if (folderId == 0 && communityId == 0 && !onlySelect && initialDialogsType == 0) { devgramNoticeBell = org.telegram.ui.Components.DevGramNoticeBell.attach(this, devgramNoticeBell, filterTabsView, floatingButton3, floatingButtonStories); org.telegram.messenger.DevGramLyricsJobs.resume(currentAccount); }
+        // Restore this screen's folder before any list refresh. Other dialog pickers
+        // share the controller's two filter slots and may have replaced them.
+        restoreSelectedDialogFilterOnResume();
         // DevGram: применяем настройки внешнего вида сразу при возврате, без перезахода
         if (filterTabsView != null) {
             filterTabsView.forceRecalcTabs();
@@ -7187,11 +7531,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             blurredView.setVisibility(View.GONE);
             blurredView.setBackground(null);
         }
-        if (viewPages != null) {
-            for (int a = 0; a < viewPages.length; a++) {
-                viewPages[a].dialogsAdapter.notifyDataSetChanged();
-            }
-        }
+        refreshDialogPagesOnResume();
         if (commentView != null) {
             commentView.onResume();
         }
@@ -7361,15 +7701,6 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         updateStoriesVisibility(false);
         checkSuggestClearDatabase();
         checkUi_mainTabsVisible();
-        if (filterTabsView != null && viewPages[0] != null && viewPages[0].dialogsAdapter != null) {
-            int dialogsType = viewPages[0].dialogsAdapter.getDialogsType();
-            if (dialogsType == DIALOGS_TYPE_FOLDER1 || dialogsType == DIALOGS_TYPE_FOLDER2) {
-                MessagesController.DialogFilter dialogFilter = getMessagesController().selectedDialogFilter[dialogsType == DIALOGS_TYPE_FOLDER1 ? 0 : 1];
-                if (dialogFilter != null) {
-                    filterTabsView.selectTabWithStableId(dialogFilter.localId);
-                }
-            }
-        }
     }
 
     @Override
@@ -7418,6 +7749,20 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 viewPages[a].dialogsAdapter.pause();
             }
         }
+    }
+
+    public boolean canUseSystemBack() {
+        if (fragmentView == null || rightSlidingDialogContainer == null || dialogStoriesCell == null || onlySelect
+                || initialDialogsType != DIALOGS_TYPE_DEFAULT || searchString != null || folderId != 0
+                || tabsAnimationInProgress || startedTracking || rightSlidingDialogContainer.hasFragment()
+                || filterTabsView != null && filterTabsView.getVisibility() == View.VISIBLE && !filterTabsView.isFirstTabSelected()
+                || getLastStoryViewer() != null && getLastStoryViewer().attachedToParent()
+                || actionBar != null && actionBar.isSearchFieldVisible()
+                // onBackPressed(false) прокрутил бы истории — не дёргаем его, пока они раскрыты
+                || dialogStoriesCell.isFullExpanded()) {
+            return false;
+        }
+        return onBackPressed(false);
     }
 
     @Override
@@ -7512,6 +7857,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     @Override
     public void onBecomeFullyVisible() {
         super.onBecomeFullyVisible();
+        if (folderId == 0 && communityId == 0 && !onlySelect && initialDialogsType == 0) DevGramQuickSetup.schedule(this);
         if (isArchive()) {
             SharedPreferences preferences = MessagesController.getGlobalMainSettings();
             boolean showArchiveHint = preferences.getBoolean("archivehint", true);
@@ -8015,9 +8361,50 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
     }
 
+    private boolean dgBypassBioGate = false;
+
+    // DevGram: объект по позиции клика (для проверки «нужен отпечаток на вход»)
+    private Object dgItemForClick(RecyclerListView.Adapter adapter, int position) {
+        try {
+            if (adapter instanceof DialogsAdapter) {
+                return ((DialogsAdapter) adapter).getItem(position);
+            } else if (searchViewPager != null && adapter == searchViewPager.dialogsSearchAdapter) {
+                return searchViewPager.dialogsSearchAdapter.getItem(position);
+            }
+        } catch (Throwable ignore) {}
+        return null;
+    }
+
+    private long dgDialogIdOf(Object object) {
+        if (object instanceof TLRPC.User) return ((TLRPC.User) object).id;
+        if (object instanceof TLRPC.Chat) return -((TLRPC.Chat) object).id;
+        if (object instanceof TLRPC.EncryptedChat) return DialogObject.makeEncryptedDialogId(((TLRPC.EncryptedChat) object).id);
+        if (object instanceof TLRPC.Dialog && !(object instanceof TLRPC.TL_dialogFolder)) return ((TLRPC.Dialog) object).id;
+        return 0;
+    }
+
     private void onItemClick(View view, int position, RecyclerListView.Adapter adapter, float x, float y) {
         if (getParentActivity() == null) {
             return;
+        }
+        // DevGram: отпечаток на открытие защищённого чата/архива/«Избранного»/секретного
+        if (!dgBypassBioGate && !actionBar.isActionModeShowed(null)) {
+            Object clickObj = dgItemForClick(adapter, position);
+            boolean isArchiveFolder = clickObj instanceof TLRPC.TL_dialogFolder;
+            long clickDid = dgDialogIdOf(clickObj);
+            boolean needBio = (isArchiveFolder && org.telegram.messenger.DevGramLockedChats.bioArchive())
+                    || (clickDid != 0 && org.telegram.messenger.DevGramLockedChats.needsBioToOpen(currentAccount, clickDid));
+            if (needBio) {
+                org.telegram.messenger.DevGramLockedChatsGate.prompt(getParentActivity(), () -> {
+                    dgBypassBioGate = true;
+                    try {
+                        onItemClick(view, position, adapter, x, y);
+                    } finally {
+                        dgBypassBioGate = false;
+                    }
+                });
+                return;
+            }
         }
         long dialogId = 0;
         long topicId = 0;
@@ -8163,7 +8550,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             }
 
 
-            if ((!getMessagesController().isForum(dialogId) || isBotForumWithEmptyTopics(dialogId)) && (!selectedDialogs.isEmpty() || (initialDialogsType == DIALOGS_TYPE_FORWARD && selectAlertString != null))) {
+            if ((!getMessagesController().isForum(dialogId) && !getMessagesController().isCommunity(dialogId) || isBotForumWithEmptyTopics(dialogId)) && (!selectedDialogs.isEmpty() || (initialDialogsType == DIALOGS_TYPE_FORWARD && selectAlertString != null))) {
                 if (!selectedDialogs.contains(dialogId) && !checkCanWrite(dialogId)) {
                     return;
                 }
@@ -8615,6 +9002,44 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         return null;
     }
 
+    // DevGram: скрыть/показать чат (скрытые запароленные чаты). Если пасскода ещё нет —
+    // сначала предлагаем задать его на красивом PIN-экране, затем прячем чат.
+    private void dgToggleLockChat(long did) {
+        if (did == 0 || getParentActivity() == null) {
+            return;
+        }
+        boolean locked = org.telegram.messenger.DevGramLockedChats.isLocked(currentAccount, did);
+        if (!locked && !org.telegram.messenger.DevGramLockedChats.hasPasscode()) {
+            DevGramPasscodeSheet.showSet(getParentActivity(), pin -> {
+                org.telegram.messenger.DevGramLockedChats.setPasscode(pin);
+                org.telegram.messenger.DevGramLockedChats.setLocked(currentAccount, did, true);
+                getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+                BulletinFactory.of(this).createSimpleBulletin(R.raw.ic_mute,
+                        org.telegram.messenger.DevGramLocale.getString(R.string.DevGramLockedChatsHidden)).show();
+            });
+            return;
+        }
+        org.telegram.messenger.DevGramLockedChats.setLocked(currentAccount, did, !locked);
+        getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+        BulletinFactory.of(this).createSimpleBulletin(locked ? R.raw.ic_unmute : R.raw.ic_mute,
+                org.telegram.messenger.DevGramLocale.getString(locked ? R.string.DevGramLockedChatsShown : R.string.DevGramLockedChatsHidden)).show();
+    }
+
+    // DevGram: авто-скрытие раскрытых чатов по истечении TTL (для таймерных режимов)
+    private void dgScheduleAutoHide() {
+        long delay = org.telegram.messenger.DevGramLockedChats.revealAutoHideDelay();
+        if (delay <= 0) {
+            return;
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            if (!org.telegram.messenger.DevGramLockedChats.isRevealed()) {
+                getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+            } else {
+                dgScheduleAutoHide(); // ещё не истёк (или продлили) — перепланировать
+            }
+        }, delay + 50);
+    }
+
     public boolean showChatPreview(DialogCell cell) {
         final boolean isCommunityCell = cell.isDialogCommunity();
         if (isCommunityCell) {
@@ -8967,6 +9392,22 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             previewMenu[0].addView(deleteItem);
         }
 
+        // DevGram: скрыть/показать чат прямо из превью-меню (скрытые запароленные чаты)
+        if (previewMenu[0] != null && dialogId != 0 && dialogId != getUserConfig().getClientUserId()
+                && !DialogObject.isEncryptedDialog(dialogId)) {
+            boolean dgLocked = org.telegram.messenger.DevGramLockedChats.isLocked(currentAccount, dialogId);
+            ActionBarMenuSubItem lockItem = new ActionBarMenuSubItem(getParentActivity(), false, false);
+            lockItem.setTextAndIcon(
+                    org.telegram.messenger.DevGramLocale.getString(dgLocked ? R.string.DevGramLockedChatsShow : R.string.DevGramLockedChatsHide),
+                    dgLocked ? R.drawable.devgram_deleted_eye : R.drawable.msg_secret);
+            lockItem.setMinimumWidth(160);
+            final long lockDid = dialogId;
+            lockItem.setOnClickListener(e -> {
+                finishPreviewFragment();
+                AndroidUtilities.runOnUIThread(() -> dgToggleLockChat(lockDid), 150);
+            });
+            previewMenu[0].addView(lockItem);
+        }
 
         if (isCommunityCell) {
             if (searchString != null) {
@@ -9015,7 +9456,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             floatingButton3.setButtonVisible(isVisible, animated);
         }
         if (floatingButtonStories != null) {
-            floatingButtonStories.setButtonVisible(isVisible, animated);
+            floatingButtonStories.setButtonVisible(isVisible && (!org.telegram.ui.Components.DevGramClassicDesign.enabled() || getMessagesController().storiesEnabled()), animated);
         }
     }
 
@@ -9052,6 +9493,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         if (initialDialogsType == DIALOGS_TYPE_WIDGET) {
             floatingButton3.setImageResource(R.drawable.floating_check);
             floatingButton3.setContentDescription(LocaleController.getString(R.string.Done));
+        } else if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) {
+            floatingButton3.setAnimation(storiesEnabled ? R.raw.devgram_classic_write_contacts_fab_icon_camera : R.raw.devgram_classic_write_contacts_fab_icon, storiesEnabled ? 56 : 52);
+            floatingButton3.setContentDescription(getString(storiesEnabled ? R.string.AccDescrCaptureStory : R.string.NewMessageTitle));
+            floatingButtonStories.setImageResource(R.drawable.fab_compose_small);
         } else {
             floatingButton3.setImageResource(R.drawable.filled_fab_compose_32);
             floatingButton3.setContentDescription(LocaleController.getString(R.string.NewMessageTitle));
@@ -9208,7 +9653,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             viewPages[0].setTranslationY(finalTranslateListHeight * (1f - progressToActionMode));
             progressToActionMode = (float) valueAnimator.getAnimatedValue();
             for (int i = 0; i < actionBar.getChildCount(); i++) {
-                if (actionBar.getChildAt(i).getVisibility() == View.VISIBLE && actionBar.getChildAt(i) != actionBar.getActionMode() && actionBar.getChildAt(i) != actionBar.getBackButton()) {
+                if (actionBar.getChildAt(i).getVisibility() == View.VISIBLE && actionBar.getChildAt(i) != actionBar.getActionMode() && actionBar.getChildAt(i) != actionBar.getBackButton() && actionBar.getChildAt(i) != swiftgramEditButton) {
                     actionBar.getChildAt(i).setAlpha(1f - progressToActionMode);
                 }
             }
@@ -9309,8 +9754,24 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         performSelectedDialogsAction(selectedDialogs, action, alert, longPress, null);
     }
 
+    private boolean dgBypassBioDelete = false;
+
     private void performSelectedDialogsAction(ArrayList<Long> selectedDialogs, int action, boolean alert, boolean longPress, HashSet<Long> dialogsIdsToRevoke) {
         if (getParentActivity() == null) {
+            return;
+        }
+        // DevGram: отпечаток на удаление чата
+        if (!dgBypassBioDelete && action == delete && org.telegram.messenger.DevGramLockedChats.bioBeforeDelete()) {
+            final ArrayList<Long> selCopy = new ArrayList<>(selectedDialogs);
+            final HashSet<Long> revokeCopy = dialogsIdsToRevoke == null ? null : new HashSet<>(dialogsIdsToRevoke);
+            org.telegram.messenger.DevGramLockedChatsGate.prompt(getParentActivity(), () -> {
+                dgBypassBioDelete = true;
+                try {
+                    performSelectedDialogsAction(selCopy, action, alert, longPress, revokeCopy);
+                } finally {
+                    dgBypassBioDelete = false;
+                }
+            });
             return;
         }
         MessagesController.DialogFilter filter;
@@ -9700,6 +10161,96 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             scrollToTop(true, false);
         }
         hideActionMode(action != pin2 && action != pin && action != delete);
+    }
+
+    private void performSwipeAction(long dialogId, TLRPC.Dialog dialog) {
+        if (ChatObject.isCommunity(currentAccount, dialogId)) {
+            performCommunitySwipeAction(dialogId, dialog);
+            return;
+        }
+        final ArrayList<Long> selectedDialogs = new ArrayList<>();
+        selectedDialogs.add(dialogId);
+        switch (SharedConfig.getChatSwipeAction(currentAccount)) {
+            case SwipeGestureSettingsView.SWIPE_GESTURE_READ:
+                canReadCount = dialog.unread_count > 0 || dialog.unread_mark ? 1 : 0;
+                performSelectedDialogsAction(selectedDialogs, read, true, false);
+                break;
+            case SwipeGestureSettingsView.SWIPE_GESTURE_MUTE:
+                if (getMessagesController().isDialogMuted(dialogId, 0)) {
+                    canMuteCount = 0;
+                    canUnmuteCount = 1;
+                    performSelectedDialogsAction(selectedDialogs, mute, true, false);
+                } else {
+                    getNotificationsController().setDialogNotificationsSettings(dialogId, 0, NotificationsController.SETTING_MUTE_FOREVER);
+                    if (BulletinFactory.canShowBulletin(this)) {
+                        BulletinFactory.createMuteBulletin(this, NotificationsController.SETTING_MUTE_FOREVER).show();
+                    }
+                }
+                break;
+            case SwipeGestureSettingsView.SWIPE_GESTURE_PIN:
+                canPinCount = isDialogPinned(dialog) ? 0 : 1;
+                performSelectedDialogsAction(selectedDialogs, pin, true, false);
+                break;
+            case SwipeGestureSettingsView.SWIPE_GESTURE_DELETE:
+                performSelectedDialogsAction(selectedDialogs, delete, true, false);
+                break;
+        }
+    }
+
+    private void performCommunitySwipeAction(long dialogId, TLRPC.Dialog dialog) {
+        final ArrayList<TLRPC.Dialog> peers = getMessagesController().getDialogsByCommunity(-dialogId);
+        if (peers.isEmpty()) {
+            return;
+        }
+        final ArrayList<Long> peerIds = new ArrayList<>();
+        for (int a = 0, N = peers.size(); a < N; a++) {
+            peerIds.add(peers.get(a).id);
+        }
+        switch (SharedConfig.getChatSwipeAction(currentAccount)) {
+            case SwipeGestureSettingsView.SWIPE_GESTURE_READ: {
+                canReadCount = 0;
+                for (int a = 0, N = peers.size(); a < N; a++) {
+                    if (peers.get(a).unread_count > 0 || peers.get(a).unread_mark) {
+                        canReadCount++;
+                    }
+                }
+                performSelectedDialogsAction(peerIds, read, true, false);
+                break;
+            }
+            case SwipeGestureSettingsView.SWIPE_GESTURE_MUTE: {
+                final boolean mute = !getMessagesController().isCommunityMuted(-dialogId);
+                for (int a = 0, N = peerIds.size(); a < N; a++) {
+                    getNotificationsController().setDialogNotificationsSettings(peerIds.get(a), 0,
+                        mute ? NotificationsController.SETTING_MUTE_FOREVER : NotificationsController.SETTING_MUTE_UNMUTE);
+                }
+                if (BulletinFactory.canShowBulletin(this)) {
+                    BulletinFactory.createMuteBulletin(this, mute, peerIds.size(), null).show();
+                }
+                break;
+            }
+            case SwipeGestureSettingsView.SWIPE_GESTURE_PIN: {
+                final ArrayList<Long> selectedDialogs = new ArrayList<>();
+                selectedDialogs.add(dialogId);
+                canPinCount = isDialogPinned(dialog) ? 0 : 1;
+                performSelectedDialogsAction(selectedDialogs, pin, true, false);
+                break;
+            }
+            case SwipeGestureSettingsView.SWIPE_GESTURE_DELETE: {
+                performSelectedDialogsAction(peerIds, delete, true, false);
+                break;
+            }
+            default: {
+                int archivedCount = 0;
+                for (int a = 0, N = peers.size(); a < N; a++) {
+                    if (peers.get(a).folder_id != 0) {
+                        archivedCount++;
+                    }
+                }
+                canUnarchiveCount = archivedCount == peers.size() ? archivedCount : 0;
+                performSelectedDialogsAction(peerIds, archive, true, false);
+                break;
+            }
+        }
     }
 
     private void markAsRead(long did) {
@@ -10187,7 +10738,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     }
 
     private void showOrUpdateActionMode(long dialogId, View cell) {
-        addOrRemoveSelectedDialog(dialogId, cell);
+        if (dialogId != 0) addOrRemoveSelectedDialog(dialogId, cell);
         boolean updateAnimated = false;
         if (actionBar.isActionModeShowed()) {
             if (selectedDialogs.isEmpty()) {
@@ -10250,7 +10801,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 progressToActionMode = (float) valueAnimator.getAnimatedValue();
                 viewPages[0].setTranslationY(-finalTranslateListHeight * progressToActionMode);
                 for (int i = 0; i < actionBar.getChildCount(); i++) {
-                    if (actionBar.getChildAt(i).getVisibility() == View.VISIBLE && actionBar.getChildAt(i) != actionBar.getActionMode() && actionBar.getChildAt(i) != actionBar.getBackButton()) {
+                    if (actionBar.getChildAt(i).getVisibility() == View.VISIBLE && actionBar.getChildAt(i) != actionBar.getActionMode() && actionBar.getChildAt(i) != actionBar.getBackButton() && actionBar.getChildAt(i) != swiftgramEditButton) {
                         actionBar.getChildAt(i).setAlpha(1f - progressToActionMode);
                     }
                 }
@@ -10291,6 +10842,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
         updateCounters(false);
         selectedDialogsCountTextView.setNumber(selectedDialogs.size(), updateAnimated);
+        if (swiftgramEditButton != null) selectedDialogsCountTextView.setVisibility(View.INVISIBLE);
     }
 
     private void closeSearch() {
@@ -10924,6 +11476,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             }
         } else if (id == NotificationCenter.dialogFiltersUpdated) {
             updateFilterTabs(true, true);
+            restoreDialogListState();
         } else if (id == NotificationCenter.filterSettingsUpdated) {
             showFiltersHint();
         } else if (id == NotificationCenter.newSuggestionsAvailable) {
@@ -11182,7 +11735,8 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
         MessagesController messagesController = AccountInstance.getInstance(currentAccount).getMessagesController();
         if (dialogsType == DIALOGS_TYPE_DEFAULT) {
-            return messagesController.getDialogs(folderId);
+            // DevGram: прячем скрытые (запароленные) чаты из главного списка
+            return org.telegram.messenger.DevGramLockedChats.filter(messagesController.getDialogs(folderId), currentAccount);
         } else if (dialogsType == DIALOGS_TYPE_WIDGET || dialogsType == DIALOGS_TYPE_IMPORT_HISTORY) {
             return messagesController.dialogsServerOnly;
         } else if (dialogsType == DIALOGS_TYPE_ADD_USERS_TO) {
@@ -11222,12 +11776,13 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         } else if (dialogsType == 7 || dialogsType == 8) {
             MessagesController.DialogFilter dialogFilter = messagesController.selectedDialogFilter[dialogsType == 7 ? 0 : 1];
             if (dialogFilter == null) {
-                return messagesController.getDialogs(folderId);
+                return org.telegram.messenger.DevGramLockedChats.filter(messagesController.getDialogs(folderId), currentAccount);
             } else {
                 if (initialDialogsType == DIALOGS_TYPE_FORWARD) {
                     return dialogFilter.dialogsForward;
                 }
-                return dialogFilter.dialogs;
+                // DevGram: прячем скрытые чаты и внутри папок
+                return org.telegram.messenger.DevGramLockedChats.filter(dialogFilter.dialogs, currentAccount);
             }
         } else if (dialogsType == DIALOGS_TYPE_BLOCK) {
             return messagesController.dialogsForBlock;
@@ -11533,6 +12088,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
         sharedMediaEntries = entries;
         sharedLink = null;
+        forceDocument = false;
         if (commentView != null) {
             attachShareTopView(initialCaption);
         } else {
@@ -11688,6 +12244,16 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             }
 
             @Override
+            public int getSelectedCount() {
+                return sharedMediaEntries != null ? sharedMediaEntries.size() : 0;
+            }
+
+            @Override
+            public boolean canSendAsFile() {
+                return canSendDocumentsToSelectedDialogs();
+            }
+
+            @Override
             public long getDialogId() {
                 return selectedDialogs.isEmpty() ? 0 : selectedDialogs.get(0);
             }
@@ -11744,10 +12310,11 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                 if (shareTopView != null) {
                     shareTopView.setSharedMedia(currentAccount, sharedMediaEntries);
                 }
-                final boolean useExternalOptions = !notify || scheduleDate != 0;
+                final boolean useExternalOptions = !notify || scheduleDate != 0 || forceDocument;
                 if (useExternalOptions && delegate != null && !selectedDialogs.isEmpty()) {
                     DialogsActivity.this.notify = notify;
                     DialogsActivity.this.scheduleDate = scheduleDate;
+                    DialogsActivity.this.forceDocument = forceDocument;
                     final ArrayList<MessagesStorage.TopicKey> topicKeys = new ArrayList<>();
                     for (int i = 0; i < selectedDialogs.size(); i++) {
                         topicKeys.add(MessagesStorage.TopicKey.of(selectedDialogs.get(i), 0));
@@ -11843,6 +12410,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
     public boolean isArchive() {
         return folderId == 1;
+    }
+
+    public boolean isCommunity() {
+        return communityId != 0;
     }
 
     public int getType() {
@@ -12106,10 +12677,20 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         );
     }
 
+    private boolean canSendDocumentsToSelectedDialogs() {
+        for (int i = 0; i < selectedDialogs.size(); ++i) {
+            final TLRPC.Chat chat = getMessagesController().getChat(-selectedDialogs.get(i));
+            if (chat != null && !ChatObject.canSendDocument(chat)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private boolean onSendLongClick(View view) {
         if (getParentActivity() == null) return false;
 
-        boolean onlyMyself = false;
+        boolean onlyMyself = !selectedDialogs.isEmpty();
         boolean canSchedule = true;
         for (int i = 0; i < selectedDialogs.size(); ++i) {
             final long did = selectedDialogs.get(i);
@@ -12125,9 +12706,20 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         }
         final boolean onlyMyselfFinal = onlyMyself;
 
+        boolean canSendDocs = hasSharedMediaEntries() && canSendDocumentsToSelectedDialogs();
+        if (canSendDocs) {
+            for (MediaController.PhotoEntry entry : sharedMediaEntries) {
+                if (entry.hasVideoEditsLostAsDocument()) {
+                    canSendDocs = false;
+                    break;
+                }
+            }
+        }
+        final boolean multipleMedia = sharedMediaEntries != null && sharedMediaEntries.size() > 1;
+
         ItemOptions.makeOptions(this, view)
-            .add(R.drawable.input_notify_off, getString(R.string.SendWithoutSound), () -> {
-                this.notify = false;
+            .addIf(canSendDocs, R.drawable.msg_sendfile, LocaleController.getString(multipleMedia ? R.string.SendAsFiles : R.string.SendAsFile), () -> {
+                this.forceDocument = true;
                 if (delegate == null || selectedDialogs.isEmpty()) {
                     return;
                 }
@@ -12136,12 +12728,24 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
                     topicKeys.add(MessagesStorage.TopicKey.of(selectedDialogs.get(i), 0));
                 delegate.didSelectDialogs(DialogsActivity.this, topicKeys, commentView.getFieldText(), false, notify, scheduleDate, scheduleRepeatPeriod, null);
             })
-            .addIf(canSchedule, R.drawable.msg_calendar2, LocaleController.getString(R.string.ScheduleMessage), () -> {
+            .add(R.drawable.input_notify_off, getString(R.string.SendWithoutSound), () -> {
+                this.notify = false;
+                this.forceDocument = false;
+                if (delegate == null || selectedDialogs.isEmpty()) {
+                    return;
+                }
+                final ArrayList<MessagesStorage.TopicKey> topicKeys = new ArrayList<>();
+                for (int i = 0; i < selectedDialogs.size(); i++)
+                    topicKeys.add(MessagesStorage.TopicKey.of(selectedDialogs.get(i), 0));
+                delegate.didSelectDialogs(DialogsActivity.this, topicKeys, commentView.getFieldText(), false, notify, scheduleDate, scheduleRepeatPeriod, null);
+            })
+            .addIf(canSchedule, R.drawable.msg_calendar2, LocaleController.getString(onlyMyselfFinal ? R.string.SetReminder : R.string.ScheduleMessage), () -> {
                 AlertsCreator.createScheduleDatePickerDialog(getParentActivity(), onlyMyselfFinal ? getUserConfig().getClientUserId() : -1, new AlertsCreator.ScheduleDatePickerDelegate() {
                     @Override
                     public void didSelectDate(boolean notify, int scheduleDate, int scheduleRepeatPeriod) {
                         DialogsActivity.this.scheduleDate = scheduleDate;
                         DialogsActivity.this.scheduleRepeatPeriod = scheduleRepeatPeriod;
+                        DialogsActivity.this.forceDocument = false;
                         if (delegate == null || selectedDialogs.isEmpty()) {
                             return;
                         }
@@ -13909,6 +14513,40 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
             });
         });
         io.addGap();
+        // DevGram: быстрый тумблер режима призрака (как у AyuGram) — одним нажатием включает
+        // все настройки призрака (не слать прочтения/онлайн/печать, уходить в оффлайн) и выключает.
+        {
+            final boolean ghostOn = org.telegram.messenger.DevGramConfig.isGhostModeActive();
+            io.add(R.drawable.devgram_cat_ghost,
+                    ghostOn ? "Выключить призрака" : "Включить призрака", () -> {
+                org.telegram.messenger.DevGramConfig.toggleGhostMode();
+                boolean nowOn = org.telegram.messenger.DevGramConfig.isGhostModeActive();
+                getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+                BulletinFactory.of(this).createSimpleBulletin(
+                        nowOn ? R.raw.chats_hide : R.raw.chats_unhide,
+                        nowOn ? "Режим призрака включён" : "Режим призрака выключен").show();
+            });
+        }
+        // DevGram: быстрый доступ к скрытым чатам — виден только если есть хоть один скрытый.
+        // Подпись/иконка переключаются: «Показать скрытые чаты» ↔ «Скрыть скрытые чаты».
+        if (org.telegram.messenger.DevGramLockedChats.hasAny(currentAccount)) {
+            final boolean lockedRevealed = org.telegram.messenger.DevGramLockedChats.isRevealed();
+            io.add(lockedRevealed ? R.drawable.msg_secret : R.drawable.devgram_deleted_eye,
+                    LocaleController.getString(lockedRevealed
+                            ? R.string.DevGramLockedChatsQuickHide
+                            : R.string.DevGramLockedChatsQuickShow), () -> {
+                if (lockedRevealed) {
+                    org.telegram.messenger.DevGramLockedChats.setRevealed(false);
+                    getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+                } else {
+                    org.telegram.messenger.DevGramLockedChatsGate.prompt(getParentActivity(), () -> {
+                        org.telegram.messenger.DevGramLockedChats.setRevealed(true);
+                        getNotificationCenter().postNotificationName(NotificationCenter.dialogsNeedReload);
+                        dgScheduleAutoHide();
+                    });
+                }
+            });
+        }
         io.add(R.drawable.outline_saved_24, getString(R.string.SavedMessages), () -> {
             Bundle args = new Bundle();
             args.putLong("user_id", UserConfig.getInstance(currentAccount).getClientUserId());
@@ -13934,33 +14572,39 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         if (ApplicationLoader.applicationLoaderInstance != null) {
             ApplicationLoader.applicationLoaderInstance.addItemOptions(io);
         }
-        TLRPC.TL_attachMenuBots menuBots = MediaDataController.getInstance(UserConfig.selectedAccount).getAttachMenuBots();
-        if (launchActivity != null && menuBots != null && menuBots.bots != null && !menuBots.bots.isEmpty()) {
-            for (TLRPC.TL_attachMenuBot attachMenuBot : menuBots.bots) {
-                if (attachMenuBot.show_in_side_menu) {
-                    io.addBot(attachMenuBot, () -> {
-                        if (attachMenuBot.inactive || attachMenuBot.side_menu_disclaimer_needed) {
-                            WebAppDisclaimerAlert.show(getContext(), (allowSendMessage) -> {
-                                TLRPC.TL_messages_toggleBotInAttachMenu botRequest = new TLRPC.TL_messages_toggleBotInAttachMenu();
-                                botRequest.bot = MessagesController.getInstance(currentAccount).getInputUser(attachMenuBot.bot_id);
-                                botRequest.enabled = true;
-                                botRequest.write_allowed = true;
-                                ConnectionsManager.getInstance(currentAccount).sendRequest(botRequest, (response2, error2) -> AndroidUtilities.runOnUIThread(() -> {
-                                    attachMenuBot.inactive = attachMenuBot.side_menu_disclaimer_needed = false;
-                                    LaunchActivity.showAttachMenuBot(launchActivity, currentAccount, attachMenuBot, null, true);
-                                    MediaDataController.getInstance(currentAccount).updateAttachMenuBotsInCache();
-                                }), ConnectionsManager.RequestFlagInvokeAfter | ConnectionsManager.RequestFlagFailOnServerErrors);
-                            }, null, null);
-                        } else {
-                            LaunchActivity.showAttachMenuBot(launchActivity, currentAccount, attachMenuBot, null, true);
-                        }
-                    }, () -> BotWebViewSheet.deleteBot(currentAccount, attachMenuBot.bot_id, null));
+        if (getMessagesController().config.walletAvailable.get()) {
+            io.add(R.drawable.ic_gram, LocaleController.getString(R.string.WalletAttachMoney), () -> {
+                presentFragment(new WalletActivity());
+            });
+        } else {
+            TLRPC.TL_attachMenuBots menuBots = MediaDataController.getInstance(UserConfig.selectedAccount).getAttachMenuBots();
+            if (launchActivity != null && menuBots != null && menuBots.bots != null && !menuBots.bots.isEmpty()) {
+                for (TLRPC.TL_attachMenuBot attachMenuBot : menuBots.bots) {
+                    if (attachMenuBot.show_in_side_menu) {
+                        io.addBot(attachMenuBot, () -> {
+                            if (attachMenuBot.inactive || attachMenuBot.side_menu_disclaimer_needed) {
+                                WebAppDisclaimerAlert.show(getContext(), (allowSendMessage) -> {
+                                    TLRPC.TL_messages_toggleBotInAttachMenu botRequest = new TLRPC.TL_messages_toggleBotInAttachMenu();
+                                    botRequest.bot = MessagesController.getInstance(currentAccount).getInputUser(attachMenuBot.bot_id);
+                                    botRequest.enabled = true;
+                                    botRequest.write_allowed = true;
+                                    ConnectionsManager.getInstance(currentAccount).sendRequest(botRequest, (response2, error2) -> AndroidUtilities.runOnUIThread(() -> {
+                                        attachMenuBot.inactive = attachMenuBot.side_menu_disclaimer_needed = false;
+                                        LaunchActivity.showAttachMenuBot(launchActivity, currentAccount, attachMenuBot, null, true);
+                                        MediaDataController.getInstance(currentAccount).updateAttachMenuBotsInCache();
+                                    }), ConnectionsManager.RequestFlagInvokeAfter | ConnectionsManager.RequestFlagFailOnServerErrors);
+                                }, null, null);
+                            } else {
+                                LaunchActivity.showAttachMenuBot(launchActivity, currentAccount, attachMenuBot, null, true);
+                            }
+                        }, () -> BotWebViewSheet.deleteBot(currentAccount, attachMenuBot.bot_id, null));
+                    }
                 }
             }
         }
         if (getUserConfig().showCallsTab) {
             io.add(R.drawable.msg_settings_old, getString(R.string.Settings), () -> {
-                presentFragment(new SettingsActivity());
+                presentFragment(org.telegram.ui.Components.DevGramClassicDesign.settings(org.telegram.messenger.UserConfig.selectedAccount));
             });
         }
 
@@ -14008,8 +14652,9 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
     private WindowInsetsCompat onApplyWindowInsets(@NonNull View v, @NonNull WindowInsetsCompat insets) {
         windowInsetsStateHolder.setInsets(insets);
 
-        statusBarHeight = insets.getInsets(WindowInsetsCompat.Type.systemBars()).top;
-        navigationBarHeight = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom;
+        final Insets systemInsets = AndroidUtilities.getDefaultWindowInsets(insets, false);
+        statusBarHeight = systemInsets.top;
+        navigationBarHeight = systemInsets.bottom;
         final int imeInsetHeight = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
         if (this.imeInsetHeight != imeInsetHeight) {
             this.imeInsetHeight = imeInsetHeight;
@@ -14242,7 +14887,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
         final float factor0 = isSupportSearch() ? 1 : 0;
         final float factor1 = (1f - actionModeVisible) * (1f - animatorDoneButtonVisible.getFloatValue());
-        final boolean hideSearchBar = MessagesController.getGlobalMainSettings().getBoolean("dg_hideSearchBar", false);
+        final boolean hideSearchBar = org.telegram.ui.Components.DevGramClassicDesign.enabled() || MessagesController.getGlobalMainSettings().getBoolean("dg_hideSearchBar", false);
         final float scrollReveal = hideSearchBar ? 0 : (alphaByScrollOffset * (1f - getRightSlidingProgress()));
         final float factor2 = Math.max(searchFieldVisible, scrollReveal);
 
@@ -14274,6 +14919,15 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         checkUi_itemSearchVisibility();
     }
 
+    private void updateSwiftgramEditButton(boolean editing) {
+        if (swiftgramEditButton == null) return;
+        swiftgramEditButton.setText(editing ? getString(R.string.Done) : org.telegram.messenger.DevGramLocale.text("Изм."));
+        swiftgramEditButton.setContentDescription(getString(editing ? R.string.Done : R.string.Edit));
+        swiftgramEditButton.setTypeface(android.graphics.Typeface.create(editing ? "sans-serif-semibold" : "sans-serif-medium", 0));
+        swiftgramEditButton.bringToFront();
+        if (swiftgramComposeItem != null) swiftgramComposeItem.setVisibility(editing ? View.GONE : View.VISIBLE);
+    }
+
     private void checkUi_itemBackButtonVisibility() {
         if (actionBar == null) {
             return;
@@ -14283,7 +14937,10 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
         final float factor2 = 1f - getRightSlidingProgress();
         final float factor3 = 1f - animatorDoneButtonVisible.getFloatValue();
         final float factor = Math.max(progressToActionMode, factor1 * factor2 * factor3);
-        FragmentFloatingButton.setAnimatedVisibility(actionBar.getBackButton(), factor);
+        if (swiftgramEditButton != null) {
+            FragmentFloatingButton.setAnimatedVisibility(swiftgramEditButton, factor);
+            FragmentFloatingButton.setAnimatedVisibility(actionBar.getBackButton(), 0);
+        } else FragmentFloatingButton.setAnimatedVisibility(actionBar.getBackButton(), factor);
     }
 
     private void checkUi_itemOptionsVisibility() {
@@ -14323,7 +14980,7 @@ public class DialogsActivity extends BaseFragment implements NotificationCenter.
 
     private void checkUi_itemSearchVisibility() {
         final float factor0 = isSupportSearch() ? 1 : 0;
-        final float factor1 = animatorSearchButtonVisible.getFloatValue();
+        final float factor1 = org.telegram.ui.Components.DevGramClassicDesign.enabled() ? 1f - animatorSearchVisible.getFloatValue() : animatorSearchButtonVisible.getFloatValue();
         final float factor2 = 1f - getRightSlidingProgress();
         final float factor3 = 1f - animatorDoneButtonVisible.getFloatValue();
         final float factor = factor0 * factor1 * factor2 * factor3;

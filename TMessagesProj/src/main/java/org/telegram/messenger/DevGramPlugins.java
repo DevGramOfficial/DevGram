@@ -8,6 +8,7 @@
 package org.telegram.messenger;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 
 import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
@@ -30,13 +31,71 @@ public class DevGramPlugins {
     // Защита от «кирпича»: если прошлый запуск упал — авто-безопасный режим + ошибка в буфер.
     private static volatile boolean crashHandlerInstalled;
     private static volatile boolean pendingCrashNotice; // показать уведомление о крэше, когда появится активность
+    private static volatile boolean pendingCrashHasJavaTrace;
 
     // Реестр проверенных плагинов: множество SHA-256 доверенных исходников (из облака).
     private static final String RTDB = "https://devgram-d03e4-default-rtdb.europe-west1.firebasedatabase.app";
+    // DevGram: реестр проверенных плагинов держит ПОСТОЯННЫЙ SSE-стрим — он занимал одно из 100
+    // бесплатных соединений Firebase на каждом клиенте. Переехал на свой push-сервис (лимита нет),
+    // формат REST/SSE совместим (тот же /plugins_verified.json и события put), сервер зеркалит запись
+    // в Firebase для старых клиентов. Каталог/отзывы (разовые запросы) остаются на RTDB.
+    private static final String VERIFIED_BASE = "https://api.devgram.space";
     private static final String FIREBASE_API_KEY = "AIzaSyAj-Fq-7707X54Yr8t51mFAkJmCLEKtYoU";
+
+    // Отдельный пул потоков под сетевые запросы DevGram (каталог/бейджи/модерация и т.п.),
+    // чтобы НЕ делить общий Utilities.globalQueue — это ОДИН поток на всё приложение, и на
+    // холодном старте наши HTTP-запросы вставали в очередь ЗА прогревом ядра Telegram, а
+    // ещё и друг за другом (fetchFilters/fetchCatalogFast/fetchModerators выполнялись
+    // последовательно вместо параллельно) — из-за этого каталог плагинов открывался очень
+    // долго. Свой пул с несколькими потоками решает обе проблемы разом.
+    private static final java.util.concurrent.ExecutorService NET_QUEUE = java.util.concurrent.Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "DevGramNet");
+        t.setDaemon(true);
+        return t;
+    });
     private static volatile String firebaseAnonToken;
     private static volatile String firebaseAnonUid;
+    private static volatile long firebaseAnonTokenExpiresAt;
     private static volatile java.util.Set<String> verifiedHashes = new java.util.HashSet<>();
+    private static final java.util.Map<String, java.util.Set<PyObject>> pendingPluginCallbacks =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, java.util.Set<PersistentCallbackRef>> persistentPluginCallbacks =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Ссылка на многократный callback Java-proxy с безопасной отложенной очисткой. */
+    private static final class PersistentCallbackRef {
+        final PyObject callback;
+        private int activeCalls;
+        private boolean active = true;
+        private boolean closed;
+
+        PersistentCallbackRef(PyObject callback) {
+            this.callback = callback;
+        }
+
+        synchronized boolean acquire() {
+            if (!active || closed) return false;
+            activeCalls++;
+            return true;
+        }
+
+        synchronized void release() {
+            if (activeCalls > 0) activeCalls--;
+            closeIfIdle();
+        }
+
+        synchronized void deactivate() {
+            active = false;
+            closeIfIdle();
+        }
+
+        private void closeIfIdle() {
+            if (!active && activeCalls == 0 && !closed) {
+                closed = true;
+                closePyObjects(callback);
+            }
+        }
+    }
 
     public static boolean startDevServer(int port, String token) { return DevGramDevServer.start(port, token); }
     public static void stopDevServer() { DevGramDevServer.stopServer(); }
@@ -47,11 +106,27 @@ public class DevGramPlugins {
     public static String devServerToken() {
         String token = prefs().getString("dev_server_token", "");
         if (token == null || token.length() < 24) {
-            token = java.util.UUID.randomUUID().toString().replace("-", "")
-                    + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+            token = generateDevServerToken();
             prefs().edit().putString("dev_server_token", token).apply();
         }
         return token;
+    }
+
+    /** Rotate the local credential and restart an enabled dev server with the new token. */
+    public static synchronized String resetDevServerToken() {
+        boolean shouldRestart = flag("dev_server", false) || isDevServerRunning();
+        String token = generateDevServerToken();
+        prefs().edit().putString("dev_server_token", token).commit();
+        stopDevServer();
+        if (shouldRestart && !isSafeMode()) {
+            startDevServer(DEV_SERVER_PORT, token);
+        }
+        return token;
+    }
+
+    private static String generateDevServerToken() {
+        return java.util.UUID.randomUUID().toString().replace("-", "")
+                + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 8);
     }
 
     public static boolean setDevServerEnabled(boolean enabled) {
@@ -70,8 +145,10 @@ public class DevGramPlugins {
     public static String startRemoteDebugger(String platform, String host, int port) {
         try {
             loader();
-            return Python.getInstance().getModule("devgram.dev_server")
-                    .callAttr("start_debugger", platform, host, port, false).toString();
+            try (PyObject module = Python.getInstance().getModule("devgram.dev_server");
+                 PyObject result = module.callAttr("start_debugger", platform, host, port, false)) {
+                return result == null ? "unavailable" : result.toString();
+            }
         } catch (Throwable e) {
             FileLog.e(e);
             return "error:" + e.getClass().getSimpleName();
@@ -80,7 +157,9 @@ public class DevGramPlugins {
 
     public static String stopRemoteDebugger() {
         try {
-            Python.getInstance().getModule("devgram.dev_server").callAttr("stop_debugger");
+            try (PyObject module = Python.getInstance().getModule("devgram.dev_server");
+                 PyObject ignored = module.callAttr("stop_debugger")) {
+            }
             return "stopped";
         } catch (Throwable e) {
             FileLog.e(e);
@@ -90,7 +169,10 @@ public class DevGramPlugins {
 
     public static String remoteDebuggerStatus() {
         try {
-            return Python.getInstance().getModule("devgram.dev_server").callAttr("debugger_status").toString();
+            try (PyObject module = Python.getInstance().getModule("devgram.dev_server");
+                 PyObject result = module.callAttr("debugger_status")) {
+                return result == null ? "unavailable" : result.toString();
+            }
         } catch (Throwable e) {
             return "unavailable";
         }
@@ -113,6 +195,27 @@ public class DevGramPlugins {
             "    def on_send_message(self, text):",
             "        return text.replace(\":love:\", \"❤️\").replace(\":shrug:\", \"¯\\\\_(ツ)_/¯\")",
             "");
+
+    // true, если hello.py совпадает с исходным демо (его можно спокойно удалить). Если
+    // пользователь переписал файл под тем же именем — вернёт false, и мы его не тронем.
+    private static boolean isUntouchedSample(File f) {
+        try {
+            byte[] data = new byte[(int) f.length()];
+            java.io.FileInputStream in = new java.io.FileInputStream(f);
+            try {
+                int off = 0, r;
+                while (off < data.length && (r = in.read(data, off, data.length - off)) > 0) {
+                    off += r;
+                }
+            } finally {
+                in.close();
+            }
+            String content = new String(data, java.nio.charset.StandardCharsets.UTF_8);
+            return content.trim().equals(SAMPLE.trim());
+        } catch (Throwable e) {
+            return false;
+        }
+    }
 
     // Папка плагинов (внешняя files-папка — видна в файловом менеджере разработчику).
     public static File pluginsDir() {
@@ -138,15 +241,66 @@ public class DevGramPlugins {
         return loaderModule;
     }
 
+    // Каждый callAttr создаёт временную Java-обёртку PyObject. Колбэки сообщений, апдейтов и
+    // запросов вызываются часто, поэтому финализатор не успевает освобождать их вслед за нами.
+    private static void callPythonVoid(String name, Object... args) {
+        try (PyObject ignored = loader().callAttr(name, args)) {
+        }
+    }
+
+    private static int callPythonInt(String name, Object... args) {
+        try (PyObject result = loader().callAttr(name, args)) {
+            return result == null ? 0 : result.toInt();
+        }
+    }
+
+    private static boolean callPythonBoolean(String name, Object... args) {
+        try (PyObject result = loader().callAttr(name, args)) {
+            return result != null && result.toBoolean();
+        }
+    }
+
+    private static String callPythonString(String name, Object... args) {
+        try (PyObject result = loader().callAttr(name, args)) {
+            return result == null ? "" : result.toString();
+        }
+    }
+
+    private static List<String> callPythonStringList(String name, Object... args) {
+        List<String> result = new ArrayList<>();
+        try (PyObject list = loader().callAttr(name, args)) {
+            if (list == null) {
+                return result;
+            }
+            java.util.Set<PyObject> wrappers = java.util.Collections.newSetFromMap(
+                    new java.util.IdentityHashMap<>());
+            try {
+                for (PyObject item : list.asList()) {
+                    wrappers.add(item);
+                    result.add(item.toString());
+                }
+            } finally {
+                for (PyObject item : wrappers) {
+                    try {
+                        item.close();
+                    } catch (Throwable ignore) {
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
     // ===== Встроенный WebSocket-прокси (dgws.py) — локальный, без внешнего сервера =====
     public static boolean startWsProxy(String secretHex, String fakeTlsDomain, String host, int port) {
         try {
             if (!Python.isStarted()) {
                 Python.start(new AndroidPlatform(ApplicationLoader.applicationContext));
             }
-            Object r = Python.getInstance().getModule("dgws")
-                    .callAttr("start", secretHex, fakeTlsDomain, host, port);
-            return r != null && ((PyObject) r).toBoolean();
+            try (PyObject module = Python.getInstance().getModule("dgws");
+                 PyObject result = module.callAttr("start", secretHex, fakeTlsDomain, host, port)) {
+                return result != null && result.toBoolean();
+            }
         } catch (Throwable e) {
             FileLog.e(e);
             return false;
@@ -156,7 +310,9 @@ public class DevGramPlugins {
     public static void stopWsProxy() {
         try {
             if (Python.isStarted()) {
-                Python.getInstance().getModule("dgws").callAttr("stop");
+                try (PyObject module = Python.getInstance().getModule("dgws");
+                     PyObject ignored = module.callAttr("stop")) {
+                }
             }
         } catch (Throwable e) {
             FileLog.e(e);
@@ -166,12 +322,14 @@ public class DevGramPlugins {
     public static String wsProxyLastError() {
         try {
             if (!Python.isStarted()) {
-                return "python не запущен";
+                return DevGramLocale.text("python не запущен");
             }
-            Object r = Python.getInstance().getModule("dgws").callAttr("last_error");
-            return r == null ? "" : r.toString();
+            try (PyObject module = Python.getInstance().getModule("dgws");
+                 PyObject result = module.callAttr("last_error")) {
+                return result == null ? "" : result.toString();
+            }
         } catch (Throwable e) {
-            return "мост: " + e;
+            return DevGramLocale.text("мост: ") + e;
         }
     }
 
@@ -180,8 +338,10 @@ public class DevGramPlugins {
             if (!Python.isStarted()) {
                 return false;
             }
-            Object r = Python.getInstance().getModule("dgws").callAttr("is_running");
-            return r != null && ((PyObject) r).toBoolean();
+            try (PyObject module = Python.getInstance().getModule("dgws");
+                 PyObject result = module.callAttr("is_running")) {
+                return result != null && result.toBoolean();
+            }
         } catch (Throwable e) {
             return false;
         }
@@ -196,34 +356,55 @@ public class DevGramPlugins {
 
         // ---- защита от «кирпича» ----
         installCrashHandler();
-        // если прошлый запуск не завершился штатно (boot_pending остался) ИЛИ был пойман краш —
-        // значит приложение упало → принудительно включаем безопасный режим (хуки не привязываются)
-        boolean prevCrash = prefs().getBoolean("boot_pending", false) || prefs().getBoolean("crashed", false);
+        // boot_pending сам по себе не означает сбой: процесс мог быть остановлен обновлением,
+        // системой или пользователем. Для Java доверяем нашему handler, для native/ANR —
+        // системной причине завершения процесса (Android 11+).
+        boolean javaCrash = prefs().getBoolean("crashed", false);
+        boolean bootWasPending = prefs().getBoolean("boot_pending", false);
+        long previousBootStartedAt = prefs().getLong("boot_started_at", 0L);
+        boolean nativeCrash = !javaCrash && bootWasPending && previousExitWasCrash(previousBootStartedAt);
+        boolean prevCrash = javaCrash || nativeCrash;
         if (prevCrash) {
             setFlag("safe_mode", true);
             pendingCrashNotice = true;
+            pendingCrashHasJavaTrace = javaCrash;
+            // Отчёт в RTDB отправляет DevGramExitReport (по системной причине завершения, с
+            // нативным tombstone) — здесь только безопасный режим и диалог при следующем показе.
+            if (!javaCrash) {
+                // boot_pending also detects an interrupted startup/update. It must not
+                // attach a Java stack left over from an older application version.
+                prefs().edit().remove("last_crash").remove("last_crash_time")
+                        .remove("last_crash_version").apply();
+            }
         }
-        prefs().edit().putBoolean("crashed", false).putBoolean("boot_pending", true).apply();
+        SharedPreferences.Editor bootEditor = prefs().edit()
+                .putBoolean("crashed", false)
+                .putBoolean("boot_pending", true)
+                .putLong("boot_started_at", System.currentTimeMillis());
+        // Нативный отчёт не должен подхватывать Java-стек от какого-либо старого запуска.
+        if (!javaCrash) bootEditor.remove("last_crash");
+        bootEditor.apply();
 
         fetchVerified();        // быстрый первый снимок реестра
         fetchBlocked();         // блок-лист запрещённых к публикации плагинов
         // Раньше держали постоянный SSE-стрим (1 соединение/устройство → упор в лимит Firebase
         // 100 одновременных). Заменили на периодический опрос — короткие GET'ы соединение не держат.
         scheduleRegistryPoll();
-        initHooks();            // инициализируем Pine до загрузки плагинов (on_load может хукать)
+        if (!isSafeMode()) {
+            initHooks();        // обычно уже поднято в ApplicationLoader из главного потока (on_load может хукать)
+        }
         try {
             File dir = pluginsDir();
-            // при первом запуске кладём пример
+            // Раньше при первом запуске сюда клали демо-плагин hello.py («Привет DevGram»).
+            // Больше не кладём и один раз подчищаем его у тех, у кого он уже лежит — но ТОЛЬКО
+            // если файл не редактировали (содержимое совпадает с исходным SAMPLE), чтобы не
+            // удалить плагин, который пользователь мог переписать под себя под тем же именем.
             File sample = new File(dir, "hello.py");
-            if (!sample.exists() && dir.list() != null && dir.list().length == 0) {
-                try {
-                    java.io.FileWriter w = new java.io.FileWriter(sample);
-                    w.write(SAMPLE);
-                    w.close();
-                } catch (Throwable ignore) {
-                }
+            if (sample.exists() && isUntouchedSample(sample)) {
+                //noinspection ResultOfMethodCallIgnored
+                sample.delete();
             }
-            int n = loader().callAttr("load_dir", dir.getAbsolutePath()).toInt();
+            int n = callPythonInt("load_dir", dir.getAbsolutePath());
             applySavedEnabled();    // восстановить вкл/выкл, сохранённые пользователем
             refreshWantsUpdates();
             refreshRequestHooks();  // повесить хук TL-запросов, если плагины их используют
@@ -232,7 +413,7 @@ public class DevGramPlugins {
             if (flag("dev_mode", false) && !isSafeMode()) {
                 setDevServerEnabled(true);
             }
-            FileLog.d("[DevGramPlugins] загружено плагинов: " + n + " из " + dir.getAbsolutePath());
+            FileLog.d(DevGramLocale.text("[DevGramPlugins] загружено плагинов: ") + n + DevGramLocale.text(" из ") + dir.getAbsolutePath());
         } catch (Throwable e) {
             FileLog.e(e);
             // Chaquopy/файловая система могут быть ещё не готовы после аварийного запуска.
@@ -254,9 +435,8 @@ public class DevGramPlugins {
         if (text == null || !loaded || isSafeMode()) {
             return text;
         }
-        try {
-            PyObject r = loader().callAttr("dispatch_send", account, text.toString());
-            return r == null ? text : r.toString();
+        try (PyObject result = loader().callAttr("dispatch_send", account, text.toString())) {
+            return result == null ? text : result.toString();
         } catch (Throwable e) {
             FileLog.e(e);
             return text;
@@ -268,22 +448,57 @@ public class DevGramPlugins {
             return;
         }
         try {
-            loader().callAttr("dispatch_receive", text.toString());
+            callPythonVoid("dispatch_receive", text.toString());
         } catch (Throwable ignore) {
         }
     }
 
     // Список плагинов для менеджера: строки id␟name␟version␟author␟enabled.
+    // DevGram: общий лог плагинов (буфер в Python-загрузчике) — экран «Логи плагинов».
+    public static void logLine(String msg) {
+        if (msg == null || msg.isEmpty()) {
+            return;
+        }
+        try {
+            callPythonVoid("dg_log", msg);
+        } catch (Throwable ignore) {
+        }
+    }
+
+    public static String pluginLogs() {
+        try {
+            String s = callPythonString("get_logs");
+            return s == null ? "" : s;
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    public static void clearPluginLogs() {
+        try {
+            callPythonVoid("clear_logs");
+        } catch (Throwable ignore) {
+        }
+    }
+
     public static List<String> listPlugins() {
         List<String> res = new ArrayList<>();
         if (!loaded) {
             loadAll();
         }
         try {
-            PyObject list = loader().callAttr("list_plugins");
-            for (PyObject o : list.asList()) {
-                res.add(o.toString());
+            res.addAll(callPythonStringList("list_plugins"));
+            android.content.SharedPreferences.Editor editor = prefs().edit();
+            boolean changed = false;
+            for (String row : res) {
+                String[] fields = row.split("\u001f", -1);
+                if (fields.length > 5 && !fields[0].isEmpty() && !fields[5].isEmpty()
+                        && new File(fields[5]).getName().equals(fields[5])) {
+                    editor.putString("file_" + fields[0], fields[5]);
+                    changed = true;
+                }
             }
+            if (changed) editor.apply();
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -293,10 +508,24 @@ public class DevGramPlugins {
     public static void setEnabled(String id, boolean enabled) {
         try {
             prefs().edit().putBoolean("enabled_" + id, enabled).apply(); // персистим состояние
-            loader().callAttr("set_enabled", id, enabled);
+            callPythonVoid("set_enabled", id, enabled);
             refreshWantsUpdates();
             refreshRequestHooks();
+            logLine((enabled ? DevGramLocale.text("включён плагин: ") : DevGramLocale.text("выключен плагин: ")) + id);
         } catch (Throwable ignore) {
+        }
+    }
+
+    /** Сохранённое состояние плагина без запуска Python-кода. Нужно загрузчику для
+     * отложенной загрузки: выключенный плагин не должен даже создавать экземпляр. */
+    public static boolean isPluginEnabled(String id) {
+        return id != null && !id.isEmpty() && prefs().getBoolean("enabled_" + id, true);
+    }
+
+    /** Обновить только сохранённое состояние, не вызывая lifecycle повторно. */
+    public static void persistPluginEnabled(String id, boolean enabled) {
+        if (id != null && !id.isEmpty()) {
+            prefs().edit().putBoolean("enabled_" + id, enabled).apply();
         }
     }
 
@@ -311,7 +540,7 @@ public class DevGramPlugins {
                 }
                 boolean en = prefs().getBoolean("enabled_" + id, true);
                 if (!en) {
-                    loader().callAttr("set_enabled", id, false);
+                    callPythonVoid("set_enabled", id, false);
                 }
             }
         } catch (Throwable ignore) {
@@ -337,9 +566,27 @@ public class DevGramPlugins {
         return flag("safe_mode", false);
     }
 
+    /** Немедленно остановить плагины, не изменяя сохранённые состояния их тумблеров. */
+    public static void enterSafeMode() {
+        try {
+            callPythonVoid("enter_safe_mode");
+        } catch (Throwable e) {
+            FileLog.e(e);
+        } finally {
+            DevGramPillStack.unregisterAllPluginPills();
+            DevGramPanelTabs.clear();
+            for (String pluginId : new ArrayList<>(pluginUnhooks.keySet())) {
+                unhookPlugin(pluginId);
+            }
+            wantsUpdatesFlag = false;
+            wantsRequestHooksFlag = false;
+        }
+    }
+
     public static String pythonVersion() {
         try {
-            return loader().callAttr("python_version").toString();
+            String version = callPythonString("python_version");
+            return version.isEmpty() ? "3.11" : version;
         } catch (Throwable e) {
             return "3.11";
         }
@@ -355,8 +602,66 @@ public class DevGramPlugins {
         return DevGramPillStack.registerPluginPill(pluginId, pillId, name, text, valueCallback, clickCallback, longClickCallback, enabled);
     }
 
+    public static long pluginExecutionStarted(String pluginId, String pluginName, String fileName) {
+        return DevGramPluginWatchdog.onExecutionStarted(pluginId, pluginName, fileName);
+    }
+
+    public static void pluginExecutionFinished(long token) {
+        DevGramPluginWatchdog.onExecutionFinished(token);
+    }
+
     public static void unregisterPills(String pluginId) {
         DevGramPillStack.unregisterPluginPills(pluginId);
+    }
+
+    // ---- вкладка плагина в панели Эмодзи/GIF/Стикеры (EmojiView.TAB_PLUGIN) ----
+    public static void registerPanelTab(String pluginId, String title, com.chaquo.python.PyObject buildView, com.chaquo.python.PyObject actionClick, String iconPath) {
+        DevGramPanelTabs.register(pluginId, title, buildView, actionClick, iconPath);
+    }
+
+    public static void unregisterPanelTab(String pluginId) {
+        DevGramPanelTabs.unregister(pluginId);
+    }
+
+    public static List<String> panelTabPluginIds() {
+        // Дополнительно фильтруем по сохранённому состоянию: cleanup при выключении удаляет
+        // вкладку, а эта проверка закрывает короткое окно между нажатием тумблера и очисткой.
+        List<String> res = new ArrayList<>();
+        for (String id : DevGramPanelTabs.pluginIds()) {
+            if (prefs().getBoolean("enabled_" + id, true)) {
+                res.add(id);
+            }
+        }
+        return res;
+    }
+
+    public static String panelTabTitle(String pluginId) {
+        return DevGramPanelTabs.title(pluginId);
+    }
+
+    public static android.view.View buildPanelTabView(String pluginId, android.content.Context context, long dialogId) {
+        if (!prefs().getBoolean("enabled_" + pluginId, true)) {
+            return null;
+        }
+        return DevGramPanelTabs.buildView(pluginId, context, dialogId);
+    }
+
+    public static boolean panelTabHasAction(String pluginId) {
+        return pluginId != null && prefs().getBoolean("enabled_" + pluginId, true) && DevGramPanelTabs.hasAction(pluginId);
+    }
+
+    public static void panelTabActionClick(String pluginId, android.view.View anchor, long dialogId) {
+        if (pluginId == null || !prefs().getBoolean("enabled_" + pluginId, true)) {
+            return;
+        }
+        DevGramPanelTabs.triggerAction(pluginId, anchor, dialogId);
+    }
+
+    public static android.graphics.drawable.Drawable buildPanelTabIcon(String pluginId, android.content.Context context) {
+        if (pluginId == null || !prefs().getBoolean("enabled_" + pluginId, true)) {
+            return null;
+        }
+        return DevGramPanelTabs.icon(pluginId, context);
     }
 
     public static long myId() {
@@ -378,6 +683,45 @@ public class DevGramPlugins {
                 FileLog.e(e);
             }
         });
+    }
+
+    // DevGram: то же самое, но с готовым списком entities (жирный текст/текстовые ссылки
+    // и т.п.) — плагин строит их сам через jclass на TLRPC.TL_messageEntity* классы, тут
+    // просто прокидываем список в SendMessageParams.of вместо null.
+    public static void sendMessageEntities(long dialogId, String text, ArrayList<TLRPC.MessageEntity> entities) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+        AndroidUtilities.runOnUIThread(() -> {
+            try {
+                int account = UserConfig.selectedAccount;
+                SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(
+                        text, dialogId, null, null, null, true, entities, null, null, true, 0, 0, null, false);
+                SendMessagesHelper.getInstance(account).sendMessage(params);
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+        });
+    }
+
+    // DevGram: обновить био/"о себе" ТЕКУЩЕГО аккаунта — тот же TL-запрос, что и штатный
+    // ChangeBioActivity (account.updateProfile, flags|=4 под about). Нужен плагинам, которые
+    // транслируют динамический статус в профиль.
+    public static void updateProfileAbout(String about) {
+        if (about == null) return;
+        try {
+            int account = UserConfig.selectedAccount;
+            org.telegram.tgnet.tl.TL_account.updateProfile req = new org.telegram.tgnet.tl.TL_account.updateProfile();
+            req.about = about;
+            req.flags |= 4;
+            org.telegram.tgnet.ConnectionsManager.getInstance(account).sendRequest(req, (response, error) -> {
+                if (error != null) {
+                    FileLog.e("DevGram updateProfileAbout: " + error.text);
+                }
+            });
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
     }
 
     // Короткое всплывающее уведомление (тост).
@@ -476,15 +820,49 @@ public class DevGramPlugins {
         });
     }
 
+    // DEBUG: прогоняет файл через те же проверки, что делает
+    // SendMessagesHelper.prepareSendingDocumentInternal ПЕРЕД отправкой (exists/length/
+    // isInternalUri) — тот код асинхронный и глотает причину отказа молча (просто
+    // показывает нейтральный «Вложение не поддерживается»), а тут можно увидеть точную
+    // причину до вызова send_photo/send_file.
+    public static String debugCheckAttachment(String path) {
+        try {
+            if (path == null || path.isEmpty()) return "path is null/empty";
+            java.io.File f = new java.io.File(path);
+            StringBuilder sb = new StringBuilder();
+            sb.append("path=").append(path).append("\n");
+            sb.append("exists=").append(f.exists()).append("\n");
+            sb.append("length=").append(f.length()).append("\n");
+            sb.append("canonicalPath=");
+            try {
+                sb.append(f.getCanonicalPath());
+            } catch (Throwable e) {
+                sb.append("<error: ").append(e).append(">");
+            }
+            sb.append("\n");
+            sb.append("isInternalUri=").append(AndroidUtilities.isInternalUri(android.net.Uri.fromFile(f))).append("\n");
+            sb.append("packageName=").append(ApplicationLoader.applicationContext.getPackageName());
+            return sb.toString();
+        } catch (Throwable e) {
+            return "debugCheckAttachment crashed: " + e;
+        }
+    }
+
     // ---- client_utils: богатая отправка ----
     // Отправить фото из файла (path — абсолютный путь), с подписью.
     public static void sendPhoto(long dialogId, String path, String caption) {
+        sendPhotoEntities(dialogId, path, caption, null);
+    }
+
+    // DevGram: то же, что sendPhoto, но с entities для подписи (жирный текст/текстовые ссылки).
+    public static void sendPhotoEntities(long dialogId, String path, String caption, ArrayList<TLRPC.MessageEntity> entities) {
         if (path == null || path.isEmpty()) return;
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 AccountInstance ai = AccountInstance.getInstance(UserConfig.selectedAccount);
+                // 12.9.7: 17-арг сигнатура (…, int payStars, SendMessageChatArguments)
                 SendMessagesHelper.prepareSendingPhoto(ai, path, null, dialogId, null, null, null,
-                        caption, null, null, null, 0, null, true, 0, 0, null, 0);
+                        caption, entities, null, null, 0, null, true, 0, 0, null);
             } catch (Throwable e) {
                 FileLog.e(e);
             }
@@ -497,8 +875,13 @@ public class DevGramPlugins {
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 AccountInstance ai = AccountInstance.getInstance(UserConfig.selectedAccount);
+                // Порядок аргументов: (…, Uri uri, String caption, String mime, long dialogId, …).
+                // РАНЬШЕ caption и mime были перепутаны → "dgpkg:<id>" уходил в mime, а подпись
+                // терялась. modbot видел файл «без подписи», клал в uid:<id>, и при нескольких
+                // пакетах от одного автора они коллизировали — часть плагинов не архивировалась
+                // и не устанавливалась. Теперь caption на своём месте (5-й аргумент).
                 SendMessagesHelper.prepareSendingDocument(ai, path, path, null, caption, null, dialogId,
-                        null, null, null, null, null, true, 0, null, null, 0, false);
+                        null, null, null, null, null, true, 0, null, null, false);
             } catch (Throwable e) {
                 FileLog.e(e);
             }
@@ -552,21 +935,26 @@ public class DevGramPlugins {
     // Сырой TL-запрос: request — Java-объект TLObject (плагин строит через jclass),
     // callback (может быть null) зовётся с (response, errorText). Возвращает токен запроса.
     public static int sendRequest(final Object request, final com.chaquo.python.PyObject callback) {
+        return sendRequestForPlugin("", request, callback);
+    }
+
+    public static int sendRequestForPlugin(final String pluginId, final Object request,
+            final com.chaquo.python.PyObject callback) {
         try {
             if (!(request instanceof org.telegram.tgnet.TLObject)) {
+                closePyObjects(callback);
                 return 0;
             }
+            if (!trackPendingCallback(pluginId, callback)) return 0;
             int account = UserConfig.selectedAccount;
             return org.telegram.tgnet.ConnectionsManager.getInstance(account).sendRequest((org.telegram.tgnet.TLObject) request,
                     (response, error) -> {
                         if (callback == null) return;
-                        try {
-                            callback.call(response, error != null ? error.text : null);
-                        } catch (Throwable e) {
-                            FileLog.e(e);
-                        }
+                        callPendingPythonCallback(pluginId, callback,
+                                response, error != null ? error.text : null);
                     });
         } catch (Throwable e) {
+            finishPendingCallback(pluginId, callback);
             FileLog.e(e);
             return 0;
         }
@@ -575,31 +963,109 @@ public class DevGramPlugins {
     // ---- android_utils: потоки ----
     // Выполнить Python-функцию на UI-потоке (delayMs — задержка в мс).
     public static void runOnUi(final com.chaquo.python.PyObject fn, long delayMs) {
+        runOnUiForPlugin("", fn, delayMs);
+    }
+
+    public static void runOnUiForPlugin(final String pluginId, final com.chaquo.python.PyObject fn, long delayMs) {
         if (fn == null) return;
-        Runnable r = () -> {
-            try {
-                fn.call();
-            } catch (Throwable e) {
-                FileLog.e(e);
+        if (!trackPendingCallback(pluginId, fn)) return;
+        Runnable r = () -> callPendingPythonCallback(pluginId, fn);
+        try {
+            if (delayMs > 0) {
+                AndroidUtilities.runOnUIThread(r, delayMs);
+            } else {
+                AndroidUtilities.runOnUIThread(r);
             }
-        };
-        if (delayMs > 0) {
-            AndroidUtilities.runOnUIThread(r, delayMs);
-        } else {
-            AndroidUtilities.runOnUIThread(r);
+        } catch (Throwable e) {
+            finishPendingCallback(pluginId, fn);
+            FileLog.e(e);
         }
     }
 
     // Выполнить Python-функцию в фоновой очереди (не блокирует UI).
     public static void runOnQueue(final com.chaquo.python.PyObject fn) {
+        runOnQueueForPlugin("", fn);
+    }
+
+    public static void runOnQueueForPlugin(final String pluginId, final com.chaquo.python.PyObject fn) {
         if (fn == null) return;
-        Utilities.globalQueue.postRunnable(() -> {
-            try {
-                fn.call();
-            } catch (Throwable e) {
-                FileLog.e(e);
-            }
-        });
+        if (!trackPendingCallback(pluginId, fn)) return;
+        try {
+            NET_QUEUE.execute(() -> callPendingPythonCallback(pluginId, fn));
+        } catch (Throwable e) {
+            finishPendingCallback(pluginId, fn);
+            FileLog.e(e);
+        }
+    }
+
+    // ---- android_utils: графика ----
+    // Chaquopy-мост при вызове конструктора new Canvas(bitmap) НАПРЯМУЮ из Python иногда
+    // резолвит внутренний системный конструктор Canvas(long) вместо публичного
+    // Canvas(Bitmap) — тот на Android 9+ заблокирован политикой скрытых (non-SDK) API
+    // (NoSuchMethodError: Canvas.<init>(J)V). Обычный вызов из скомпилированного Java-кода
+    // (как здесь) этой проблеме не подвержен — javac разрешает перегрузку на этапе
+    // компиляции, без участия рефлексии/hidden-API рантайма.
+    public static android.graphics.Canvas newCanvas(android.graphics.Bitmap bitmap) {
+        return new android.graphics.Canvas(bitmap);
+    }
+
+    // FileOutputStream(String) — та же беда: у класса есть скрытый пакетный конструктор
+    // FileOutputStream(FileDescriptor, boolean), и Chaquopy при вызове new FileOutputStream(path)
+    // из Python иногда резолвит именно его вместо публичного FileOutputStream(String) —
+    // NoSuchMethodError на несуществующий (для вызывающего) не-static метод. Обычный вызов
+    // из скомпилированного Java-кода перегрузку разрешает на этапе компиляции корректно.
+    public static java.io.FileOutputStream newFileOutputStream(String path) throws java.io.FileNotFoundException {
+        return new java.io.FileOutputStream(path);
+    }
+
+    // Paint.setColor существует в двух перегрузках: setColor(int) и setColor(long)
+    // (вторая добавлена в API 26 для wide-gamut Color.pack()). Вызов через Chaquopy
+    // с обычным Python int иногда резолвит long-перегрузку, которая трактует число
+    // как упакованный цвет и лезет за ColorSpace по ID из младших битов — падает
+    // IllegalArgumentException: Invalid ID: N. Обычный вызов из скомпилированного
+    // Java-кода разрешает перегрузку на этапе компиляции и этой проблеме не подвержен.
+    public static void paintSetColor(android.graphics.Paint paint, int color) {
+        paint.setColor(color);
+    }
+
+    // Рисующие методы Canvas (drawRect/drawCircle/drawBitmap/drawText и т.д.) на
+    // современном Android фактически объявлены в скрытом суперклассе BaseCanvas,
+    // а не в самом Canvas. Обычный компилированный вызов canvas.drawRect(...) это
+    // не замечает (invoke-virtual резолвится на этапе компиляции), а Chaquopy при
+    // обращении из Python ищет метод рефлексией по классу-объявителю и упирается
+    // в политику скрытых API (тот же класс проблемы, что и с Canvas(Bitmap) и
+    // Paint.setColor выше). Поэтому весь набор рисующих операций плагинам отдаём
+    // через явные обёртки из скомпилированного Java.
+    public static void canvasDrawRect(android.graphics.Canvas c, float left, float top, float right, float bottom, android.graphics.Paint paint) {
+        c.drawRect(left, top, right, bottom, paint);
+    }
+
+    public static void canvasDrawRoundRect(android.graphics.Canvas c, android.graphics.RectF rect, float rx, float ry, android.graphics.Paint paint) {
+        c.drawRoundRect(rect, rx, ry, paint);
+    }
+
+    public static void canvasDrawCircle(android.graphics.Canvas c, float cx, float cy, float radius, android.graphics.Paint paint) {
+        c.drawCircle(cx, cy, radius, paint);
+    }
+
+    public static void canvasDrawBitmap(android.graphics.Canvas c, android.graphics.Bitmap bitmap, float left, float top, android.graphics.Paint paint) {
+        c.drawBitmap(bitmap, left, top, paint);
+    }
+
+    public static void canvasDrawText(android.graphics.Canvas c, String text, float x, float y, android.graphics.Paint paint) {
+        c.drawText(text, x, y, paint);
+    }
+
+    public static void canvasClipPath(android.graphics.Canvas c, android.graphics.Path path) {
+        c.clipPath(path);
+    }
+
+    public static void canvasSave(android.graphics.Canvas c) {
+        c.save();
+    }
+
+    public static void canvasRestore(android.graphics.Canvas c) {
+        c.restore();
     }
 
     // ---- android_utils: буфер обмена ----
@@ -640,7 +1106,8 @@ public class DevGramPlugins {
     public static String readData(String pluginId, String name) {
         try {
             File f = new File(pluginDataDir(pluginId), name.replaceAll("[^a-zA-Z0-9_.\\-]", "_"));
-            if (!f.exists() || f.length() > 8 * 1024 * 1024) {
+            // DevGram: лимит размера хранилища плагина снят (оставлен разумный потолок от OOM).
+            if (!f.exists() || f.length() > 256L * 1024 * 1024) {
                 return "";
             }
             byte[] data = new byte[(int) f.length()];
@@ -654,6 +1121,17 @@ public class DevGramPlugins {
         } catch (Throwable e) {
             return "";
         }
+    }
+
+    // Абсолютный путь к личной папке плагина (внешнее хранилище приложения, НЕ /data/data/...).
+    // Нужен плагинам, которые сами пишут бинарные файлы (например, рендерят картинку) и потом
+    // отправляют их через send_photo/send_file: tempfile.mkstemp() из Python-песочницы Chaquopy
+    // создаёт файл во внутреннем кэше (/data/data/<package>/...), а AndroidUtilities.isInternalUri()
+    // блокирует отправку ЛЮБОГО файла с таким путём как «Вложение не поддерживается» — это защита
+    // от отправки внутренних файлов приложения, но она же ловит и легитимные временные файлы
+    // плагина. Эта папка (getExternalFilesDir) под защиту не попадает.
+    public static String pluginFilesDirPath(String pluginId) {
+        return pluginDataDir(pluginId).getAbsolutePath();
     }
 
     public static void writeData(String pluginId, String name, String content) {
@@ -674,10 +1152,7 @@ public class DevGramPlugins {
             return res;
         }
         try {
-            PyObject list = loader().callAttr("menu_items");
-            for (PyObject o : list.asList()) {
-                res.add(o.toString());
-            }
+            res.addAll(callPythonStringList("menu_items"));
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -686,7 +1161,29 @@ public class DevGramPlugins {
 
     public static void menuClick(String pluginId, String label, String messageText, long dialogId) {
         try {
-            loader().callAttr("menu_click", pluginId, label, messageText == null ? "" : messageText, dialogId);
+            callPythonVoid("menu_click", pluginId, label, messageText == null ? "" : messageText, dialogId);
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    // ---- пункты меню длинного тапа по ССЫЛКЕ ----
+    public static List<String> linkMenuItems(String url) {
+        List<String> res = new ArrayList<>();
+        if (!loaded || isSafeMode()) {
+            return res;
+        }
+        try {
+            res.addAll(callPythonStringList("link_menu_items", url == null ? "" : url));
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        return res;
+    }
+
+    public static void linkMenuClick(String pluginId, String label, String url, long dialogId) {
+        try {
+            callPythonVoid("link_menu_click", pluginId, label, url == null ? "" : url, dialogId);
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -699,7 +1196,7 @@ public class DevGramPlugins {
 
     public static void refreshWantsUpdates() {
         try {
-            wantsUpdatesFlag = loader().callAttr("wants_updates").toBoolean();
+            wantsUpdatesFlag = callPythonBoolean("wants_updates");
         } catch (Throwable e) {
             wantsUpdatesFlag = false;
         }
@@ -707,16 +1204,16 @@ public class DevGramPlugins {
 
     public static void onUpdate(int account, Object update) {
         try {
-            loader().callAttr("dispatch_update", account, update);
+            callPythonVoid("dispatch_update", account, update);
         } catch (Throwable ignore) {
         }
     }
 
     public static boolean onIntent(android.content.Intent intent) {
         if (intent == null || !loaded || isSafeMode()) return false;
-        try {
-            return Python.getInstance().getModule("devgram.intents")
-                    .callAttr("dispatch", intent).toBoolean();
+        try (PyObject module = Python.getInstance().getModule("devgram.intents");
+             PyObject result = module.callAttr("dispatch", intent)) {
+            return result != null && result.toBoolean();
         } catch (Throwable e) {
             FileLog.e(e);
             return false;
@@ -741,22 +1238,63 @@ public class DevGramPlugins {
         }
     }
 
+    /** Open a Telegram dialog without exposing overloaded Fragment APIs to Python. */
+    public static boolean openDialog(long dialogId) {
+        if (dialogId == 0 || DialogObject.isFolderDialogId(dialogId)) return false;
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            AndroidUtilities.runOnUIThread(() -> openDialogInternal(dialogId));
+            return true;
+        }
+        return openDialogInternal(dialogId);
+    }
+
+    private static boolean openDialogInternal(long dialogId) {
+        try {
+            org.telegram.ui.ActionBar.BaseFragment fragment = org.telegram.ui.LaunchActivity.getSafeLastFragment();
+            if (fragment == null || fragment.getParentLayout() == null) return false;
+            android.os.Bundle args = new android.os.Bundle();
+            if (DialogObject.isEncryptedDialog(dialogId)) {
+                args.putInt("enc_id", DialogObject.getEncryptedChatId(dialogId));
+            } else if (DialogObject.isUserDialog(dialogId)) {
+                args.putLong("user_id", dialogId);
+            } else if (DialogObject.isChatDialog(dialogId)) {
+                args.putLong("chat_id", -dialogId);
+            } else {
+                return false;
+            }
+            int account = fragment.getCurrentAccount();
+            if (account < 0) account = UserConfig.selectedAccount;
+            if (!MessagesController.getInstance(account).checkCanOpenChat(args, fragment)) return false;
+            return fragment.presentFragment(new org.telegram.ui.ChatActivity(args));
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
     // ---- диалоги / bulletins ----
     public static void bulletin(String text) {
         bulletin("info", text, org.telegram.ui.Components.Bulletin.DURATION_LONG, null, null);
     }
 
     public static void bulletin(String type, String text, int duration, String button, PyObject callback) {
+        bulletinForPlugin("", type, text, duration, button, callback);
+    }
+
+    public static void bulletinForPlugin(String pluginId, String type, String text, int duration,
+                                         String button, PyObject callback) {
         if (text == null) {
+            closePyObjects(callback);
             return;
         }
+        if (!trackPendingCallback(pluginId, callback)) return;
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 org.telegram.ui.ActionBar.BaseFragment f = org.telegram.ui.LaunchActivity.getSafeLastFragment();
                 if (f != null) {
                     org.telegram.ui.Components.BulletinFactory factory = org.telegram.ui.Components.BulletinFactory.of(f);
                     org.telegram.ui.Components.Bulletin bulletin;
-                    Runnable action = callback == null ? null : () -> callPythonCallback(callback);
+                    Runnable action = callback == null ? null : () -> callPythonCallback(pluginId, callback);
                     if (button != null && !button.isEmpty()) {
                         int icon = "error".equals(type) ? R.raw.error
                                 : "success".equals(type) ? R.raw.contact_check : R.raw.info;
@@ -770,9 +1308,15 @@ public class DevGramPlugins {
                         bulletin = factory.createSimpleBulletin(R.raw.info, text)
                                 .setDuration(Math.max(500, duration));
                     }
+                    if (callback != null) {
+                        bulletin.setOnHideListener(() -> finishPendingCallback(pluginId, callback));
+                    }
                     bulletin.show();
+                } else {
+                    finishPendingCallback(pluginId, callback);
                 }
             } catch (Throwable e) {
+                finishPendingCallback(pluginId, callback);
                 FileLog.e(e);
             }
         });
@@ -786,49 +1330,190 @@ public class DevGramPlugins {
                              String positiveText, PyObject positiveCallback,
                              String negativeText, PyObject negativeCallback,
                              String neutralText, PyObject neutralCallback) {
+        alertForPlugin("", title, message, positiveText, positiveCallback,
+                negativeText, negativeCallback, neutralText, neutralCallback);
+    }
+
+    public static void alertForPlugin(String pluginId, String title, String message,
+                                      String positiveText, PyObject positiveCallback,
+                                      String negativeText, PyObject negativeCallback,
+                                      String neutralText, PyObject neutralCallback) {
+        if (pluginId != null && !pluginId.isEmpty()
+                && (isSafeMode() || !isPluginEnabled(pluginId))) {
+            closePyObjects(positiveCallback, negativeCallback, neutralCallback);
+            return;
+        }
+        trackPendingCallback(pluginId, positiveCallback);
+        trackPendingCallback(pluginId, negativeCallback);
+        trackPendingCallback(pluginId, neutralCallback);
         AndroidUtilities.runOnUIThread(() -> {
             try {
                 org.telegram.ui.ActionBar.BaseFragment f = org.telegram.ui.LaunchActivity.getSafeLastFragment();
                 android.app.Activity a = f != null ? f.getParentActivity() : null;
                 if (a == null) {
+                    finishPendingCallbacks(pluginId, positiveCallback, negativeCallback, neutralCallback);
                     return;
                 }
                 org.telegram.ui.ActionBar.AlertDialog.Builder b = new org.telegram.ui.ActionBar.AlertDialog.Builder(a);
                 b.setTitle(title == null ? "" : title);
                 b.setMessage(message == null ? "" : message);
                 if (positiveText != null && !positiveText.isEmpty()) {
-                    b.setPositiveButton(positiveText, (dialog, which) -> callPythonCallback(positiveCallback));
+                    b.setPositiveButton(positiveText, (dialog, which) -> callPythonCallback(pluginId, positiveCallback));
                 }
                 if (negativeText != null && !negativeText.isEmpty()) {
-                    b.setNegativeButton(negativeText, (dialog, which) -> callPythonCallback(negativeCallback));
+                    b.setNegativeButton(negativeText, (dialog, which) -> callPythonCallback(pluginId, negativeCallback));
                 }
                 if (neutralText != null && !neutralText.isEmpty()) {
-                    b.setNeutralButton(neutralText, (dialog, which) -> callPythonCallback(neutralCallback));
+                    b.setNeutralButton(neutralText, (dialog, which) -> callPythonCallback(pluginId, neutralCallback));
                 }
-                b.show();
+                org.telegram.ui.ActionBar.AlertDialog dialog = b.show();
+                if (dialog != null) {
+                    dialog.setOnDismissListener(ignored -> finishPendingCallbacks(pluginId,
+                            positiveCallback, negativeCallback, neutralCallback));
+                }
+                // DevGram: текст (особенно DEBUG-трейсбеки из плагинов) должен выделяться и
+                // копироваться долгим тапом, а не только скриншотиться — стандартный AlertDialog
+                // это не даёт по умолчанию.
+                if (dialog != null && dialog.getMessageTextView() != null) {
+                    dialog.getMessageTextView().setTextIsSelectable(true);
+                }
             } catch (Throwable e) {
+                finishPendingCallbacks(pluginId, positiveCallback, negativeCallback, neutralCallback);
                 FileLog.e(e);
             }
         });
     }
 
-    private static void callPythonCallback(PyObject callback) {
-        if (callback == null || isSafeMode()) return;
-        try {
-            callback.call();
+    private static void closePyObjects(PyObject... objects) {
+        java.util.Set<PyObject> closed = java.util.Collections.newSetFromMap(
+                new java.util.IdentityHashMap<>());
+        for (PyObject object : objects) {
+            if (object == null || !closed.add(object)) continue;
+            try {
+                object.close();
+            } catch (Throwable ignore) {
+            }
+        }
+    }
+
+    private static boolean trackPendingCallback(String pluginId, PyObject callback) {
+        if (callback == null || pluginId == null || pluginId.isEmpty()) return true;
+        java.util.concurrent.atomic.AtomicBoolean accepted = new java.util.concurrent.atomic.AtomicBoolean();
+        pendingPluginCallbacks.compute(pluginId, (ignored, callbacks) -> {
+            // Проверяем состояние внутри атомарной операции: выключение плагина не должно
+            // успеть очистить реестр, после чего запоздалый поток снова добавит в него колбэк.
+            if (isSafeMode() || !isPluginEnabled(pluginId)) return callbacks;
+            if (callbacks == null) {
+                callbacks = java.util.Collections.synchronizedSet(
+                        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+            }
+            callbacks.add(callback);
+            accepted.set(true);
+            return callbacks;
+        });
+        if (!accepted.get()) closePyObjects(callback);
+        return accepted.get();
+    }
+
+    /**
+     * Забрать одноразовый колбэк из реестра перед вызовом. После этого очистка плагина
+     * уже не закроет PyObject посреди исполнения: владельцем обёртки становится этот вызов.
+     */
+    private static boolean claimPendingCallback(String pluginId, PyObject callback) {
+        if (callback == null) return false;
+        if (pluginId == null || pluginId.isEmpty()) return true;
+        java.util.Set<PyObject> callbacks = pendingPluginCallbacks.get(pluginId);
+        if (callbacks == null) return false;
+        synchronized (callbacks) {
+            if (pendingPluginCallbacks.get(pluginId) != callbacks
+                    || isSafeMode() || !isPluginEnabled(pluginId)
+                    || !callbacks.remove(callback)) {
+                return false;
+            }
+            if (callbacks.isEmpty()) pendingPluginCallbacks.remove(pluginId, callbacks);
+            return true;
+        }
+    }
+
+    private static void callPendingPythonCallback(String pluginId, PyObject callback, Object... args) {
+        if (!claimPendingCallback(pluginId, callback)) return;
+        long token = DevGramPluginWatchdog.onExecutionStarted(pluginId, pluginId, "");
+        try (PyObject ignored = callback.call(args)) {
         } catch (Throwable e) {
             FileLog.e(e);
+        } finally {
+            DevGramPluginWatchdog.onExecutionFinished(token);
+            // claimPendingCallback передал владение вызывающему коду, поэтому закрываем
+            // напрямую, а не ищем уже удалённую запись в pendingPluginCallbacks.
+            closePyObjects(callback);
         }
+    }
+
+    private static void finishPendingCallback(String pluginId, PyObject callback) {
+        if (callback == null) return;
+        if (pluginId == null || pluginId.isEmpty()) {
+            closePyObjects(callback);
+            return;
+        }
+        java.util.concurrent.atomic.AtomicBoolean removed = new java.util.concurrent.atomic.AtomicBoolean();
+        pendingPluginCallbacks.computeIfPresent(pluginId, (ignored, callbacks) -> {
+            if (callbacks.remove(callback)) removed.set(true);
+            return callbacks.isEmpty() ? null : callbacks;
+        });
+        if (removed.get()) closePyObjects(callback);
+    }
+
+    private static void finishPendingCallbacks(String pluginId, PyObject... callbacks) {
+        for (PyObject callback : callbacks) finishPendingCallback(pluginId, callback);
+    }
+
+    private static void closePendingCallbacks(String pluginId) {
+        java.util.Set<PyObject> callbacks = pendingPluginCallbacks.remove(pluginId);
+        if (callbacks == null) return;
+        PyObject[] snapshot;
+        synchronized (callbacks) {
+            snapshot = callbacks.toArray(new PyObject[0]);
+            callbacks.clear();
+        }
+        closePyObjects(snapshot);
+    }
+
+    private static void trackPersistentCallback(String pluginId, PersistentCallbackRef callback) {
+        if (callback == null || pluginId == null || pluginId.isEmpty()) return;
+        java.util.concurrent.atomic.AtomicBoolean accepted = new java.util.concurrent.atomic.AtomicBoolean();
+        persistentPluginCallbacks.compute(pluginId, (ignored, callbacks) -> {
+            if (isSafeMode() || !isPluginEnabled(pluginId)) return callbacks;
+            if (callbacks == null) {
+                callbacks = java.util.Collections.synchronizedSet(
+                        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+            }
+            callbacks.add(callback);
+            accepted.set(true);
+            return callbacks;
+        });
+        if (!accepted.get()) callback.deactivate();
+    }
+
+    private static void closePersistentCallbacks(String pluginId) {
+        java.util.Set<PersistentCallbackRef> callbacks = persistentPluginCallbacks.remove(pluginId);
+        if (callbacks == null) return;
+        PersistentCallbackRef[] snapshot;
+        synchronized (callbacks) {
+            snapshot = callbacks.toArray(new PersistentCallbackRef[0]);
+            callbacks.clear();
+        }
+        for (PersistentCallbackRef callback : snapshot) callback.deactivate();
+    }
+
+    private static void callPythonCallback(String pluginId, PyObject callback) {
+        callPendingPythonCallback(pluginId, callback);
     }
 
     // ---- настройки плагина (UI-страница) ----
     public static List<String> pluginSettings(String pluginId) {
         List<String> res = new ArrayList<>();
         try {
-            PyObject list = loader().callAttr("plugin_settings", pluginId);
-            for (PyObject o : list.asList()) {
-                res.add(o.toString());
-            }
+            res.addAll(callPythonStringList("plugin_settings", pluginId));
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -839,16 +1524,28 @@ public class DevGramPlugins {
         return !pluginSettings(pluginId).isEmpty();
     }
 
+    // Живой View для строки devgram.ui.Custom (index — позиция в списке из pluginSettings,
+    // который нужно звать первым, чтобы Python-сторона успела закэшировать сырые объекты).
+    public static android.view.View pluginSettingsCustomView(String pluginId, int index) {
+        try (PyObject view = loader().callAttr("plugin_settings_custom_view", pluginId, index)) {
+            if (view == null) return null;
+            return view.toJava(android.view.View.class);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return null;
+        }
+    }
+
     public static void pluginSettingClick(String pluginId, String key) {
         try {
-            loader().callAttr("plugin_setting_click", pluginId, key);
+            callPythonVoid("plugin_setting_click", pluginId, key);
         } catch (Throwable e) {
             FileLog.e(e);
         }
     }
 
     public static void pluginSettingChanged(String pluginId, String key, String value) {
-        try { loader().callAttr("plugin_setting_changed", pluginId, key, value); }
+        try { callPythonVoid("plugin_setting_changed", pluginId, key, value); }
         catch (Throwable e) { FileLog.e(e); }
     }
 
@@ -868,14 +1565,37 @@ public class DevGramPlugins {
                 e.printStackTrace(new java.io.PrintWriter(sw));
                 prefs().edit()
                         .putBoolean("crashed", true)
-                        .putString("last_crash", "DevGram — приложение упало:\n\n" + sw)
-                        .apply();
+                        .putString("last_crash", DevGramLocale.text("DevGram — приложение упало:\n\n") + sw)
+                        .putLong("last_crash_time", System.currentTimeMillis())
+                        .putString("last_crash_version", BuildVars.BUILD_VERSION_STRING)
+                        .commit(); // процесс сейчас завершится: асинхронный apply может не успеть
             } catch (Throwable ignore) {
             }
             if (prev != null) {
                 prev.uncaughtException(t, e); // штатная обработка (лог/рестарт)
             }
         });
+    }
+
+    private static boolean previousExitWasCrash(long previousBootStartedAt) {
+        if (android.os.Build.VERSION.SDK_INT < 30 || previousBootStartedAt <= 0) return false;
+        try {
+            android.app.ActivityManager manager = (android.app.ActivityManager)
+                    ApplicationLoader.applicationContext.getSystemService(Context.ACTIVITY_SERVICE);
+            if (manager == null) return false;
+            java.util.List<android.app.ApplicationExitInfo> exits = manager.getHistoricalProcessExitReasons(
+                    ApplicationLoader.applicationContext.getPackageName(), 0, 5);
+            for (android.app.ApplicationExitInfo exit : exits) {
+                if (exit.getTimestamp() + 2000 < previousBootStartedAt) continue;
+                int reason = exit.getReason();
+                return reason == android.app.ApplicationExitInfo.REASON_CRASH
+                        || reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                        || reason == android.app.ApplicationExitInfo.REASON_ANR;
+            }
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+        return false;
     }
 
     // Зовётся из главной активности (onResume). Один раз собирает и показывает ПОЛНЫЙ отчёт о крэше
@@ -889,11 +1609,14 @@ public class DevGramPlugins {
             }
         } catch (Throwable ignore) {
         }
+        final boolean crashNoticeNow = pendingCrashNotice;
+        final boolean crashHasJavaTrace = pendingCrashHasJavaTrace;
         if (pendingCrashNotice) {
             pendingCrashNotice = false;
+            pendingCrashHasJavaTrace = false;
             // сбор отчёта тяжёлый (logcat) — в фоне, затем показ на UI
-            Utilities.globalQueue.postRunnable(() -> {
-                final String report = collectCrashReport();
+            NET_QUEUE.execute(() -> {
+                final String report = collectCrashReport(crashHasJavaTrace);
                 saveCrashReport(report);
                 AndroidUtilities.runOnUIThread(() -> {
                     try {
@@ -904,10 +1627,18 @@ public class DevGramPlugins {
                 });
             });
         }
+        // DevGram: если включён безопасный режим — уведомить (один раз за запуск).
+        // При свежем сбое отдельный notice не дублируем: краш-диалог уже всё объясняет.
+        if (isSafeMode() && !safeModeNoticeShown && !crashNoticeNow) {
+            safeModeNoticeShown = true;
+            AndroidUtilities.runOnUIThread(DevGramPlugins::showSafeModeNotice, 1500);
+        }
         // даём приложению 8 секунд «пожить»; если за это время упадёт — boot_pending останется
         AndroidUtilities.runOnUIThread(() -> {
             try {
-                prefs().edit().putBoolean("boot_pending", false).apply();
+                prefs().edit().putBoolean("boot_pending", false)
+                        .remove("last_crash").remove("last_crash_time")
+                        .remove("last_crash_version").apply();
             } catch (Throwable ignore) {
             }
         }, 8000);
@@ -923,61 +1654,108 @@ public class DevGramPlugins {
     }
 
     // Собрать ПОЛНЫЙ отчёт: устройство, версия, Java-стек (если был) + дамп logcat (нативный бэктрейс/ANR/логи Pine).
-    private static String collectCrashReport() {
+    private static String collectCrashReport(boolean includeJavaTrace) {
         StringBuilder sb = new StringBuilder();
-        sb.append("===== DevGram: отчёт о сбое =====\n");
+        sb.append(DevGramLocale.text("===== DevGram: отчёт о сбое =====\n"));
         try {
-            sb.append("время:      ").append(new java.util.Date().toString()).append('\n');
-            sb.append("устройство: ").append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL).append('\n');
+            sb.append(DevGramLocale.text("время:      ")).append(new java.util.Date().toString()).append('\n');
+            sb.append(DevGramLocale.text("устройство: ")).append(android.os.Build.MANUFACTURER).append(' ').append(android.os.Build.MODEL).append('\n');
             sb.append("Android:    ").append(android.os.Build.VERSION.RELEASE).append(" (API ").append(android.os.Build.VERSION.SDK_INT).append(")\n");
             try {
                 Context c = ApplicationLoader.applicationContext;
                 android.content.pm.PackageInfo pi = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
-                sb.append("версия:     ").append(pi.versionName).append(" (").append(pi.versionCode).append(")\n");
+                sb.append(DevGramLocale.text("версия:     ")).append(pi.versionName).append(" (").append(pi.versionCode).append(")\n");
             } catch (Throwable ignore) {
             }
-            sb.append("хуки Pine:  ").append(hooksReady ? "инициализированы" : "нет").append('\n');
-            sb.append("плагины:\n");
+            sb.append(DevGramLocale.text("хуки Pine:  ")).append(hooksReady ? DevGramLocale.text("инициализированы") : DevGramLocale.text("нет")).append('\n');
+            sb.append(DevGramLocale.text("плагины:\n"));
             try {
                 for (String s : listPlugins()) {
                     String[] f = s.split("", -1);
                     if (f.length > 4) {
                         sb.append("   • ").append(f[1]).append(" v").append(f[2])
-                                .append(" [").append("1".equals(f[4]) ? "вкл" : "выкл").append("]\n");
+                                .append(" [").append("1".equals(f[4]) ? DevGramLocale.text("вкл") : DevGramLocale.text("выкл")).append("]\n");
                     }
                 }
             } catch (Throwable ignore) {
             }
         } catch (Throwable ignore) {
         }
-        String javaTrace = prefs().getString("last_crash", "");
-        if (javaTrace != null && !javaTrace.isEmpty()) {
-            sb.append("\n===== необработанное исключение (Java) =====\n").append(javaTrace).append('\n');
-        } else {
-            sb.append("\n(Java-исключения не зафиксировано — вероятно нативный сбой или ANR; смотри logcat ниже)\n");
+        String javaTrace = includeJavaTrace ? prefs().getString("last_crash", "") : "";
+        if (includeJavaTrace) {
+            // A captured exception belongs to exactly one report. Keeping it in
+            // preferences made later boot_pending notices show an obsolete stack
+            // under the version and time of a newly installed build.
+            prefs().edit().remove("last_crash").remove("last_crash_time")
+                    .remove("last_crash_version").apply();
         }
-        sb.append("\n===== logcat (последние строки процесса) =====\n").append(readLogcat());
+        if (javaTrace != null && !javaTrace.isEmpty()) {
+            sb.append(DevGramLocale.text("\n===== необработанное исключение (Java) =====\n")).append(javaTrace).append('\n');
+        } else {
+            // нативный сбой/ANR: причину и tombstone отдаёт система (ApplicationExitInfo)
+            String exit = DevGramExitReport.describeLatestFailure(prefs().getLong("boot_started_at", 0L));
+            sb.append('\n').append(exit.isEmpty() ? DevGramLocale.text("(Java-исключения не зафиксировано, система причину не сохранила)\n") : exit);
+        }
+        prefs().edit().remove("last_crash").apply();
+        sb.append(DevGramLocale.text("\n===== logcat (последние строки процесса) =====\n")).append(readLogcat());
         return sb.toString();
     }
 
     // Дамп собственных логов процесса (там и Java FATAL EXCEPTION, и логи Pine/Chaquopy перед падением).
     private static String readLogcat() {
+        StringBuilder all = new StringBuilder();
+        // Обычный буфер (main/system) работает всегда — дампим его первым, чтобы отчёт
+        // гарантированно собрался, даже если буфер crash недоступен/виснет.
+        all.append(DevGramLocale.text("===== буфер main+system (последние строки) =====\n"));
+        dumpLogcat(all, new String[]{"logcat", "-d", "-v", "time", "-t", "700"}, 80000);
+        // Буфер crash приложению недоступен (нет READ_LOGS, на Samsung чтение виснет) —
+        // нативный backtrace берётся из tombstone через DevGramExitReport.
+        return all.length() == 0 ? DevGramLocale.text("(logcat пуст или недоступен)") : all.toString();
+    }
+
+    private static void dumpLogcat(StringBuilder all, String[] cmd, int limit) {
+        int start = all.length();
+        Process p = null;
         try {
-            Process p = Runtime.getRuntime().exec(new String[]{"logcat", "-d", "-v", "time", "-t", "700"});
+            p = Runtime.getRuntime().exec(cmd);
+            final Process fp = p;
+            // Защита от зависания logcat: если за 4 сек не завершился — прибиваем.
+            Thread killer = new Thread(() -> {
+                try {
+                    Thread.sleep(1500);
+                } catch (InterruptedException ignored) {
+                    return;
+                }
+                try {
+                    fp.destroy();
+                } catch (Throwable ignored) {
+                }
+            });
+            killer.setDaemon(true);
+            killer.start();
             java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
-            StringBuilder all = new StringBuilder();
             String line;
             while ((line = r.readLine()) != null) {
+                if (line.contains("Kumiho-Kumiho") && line.contains("getPackageName:")) {
+                    continue;
+                }
                 all.append(line).append('\n');
-                if (all.length() > 80000) {
-                    all.append("… (обрезано)\n");
+                if (all.length() - start > limit) {
+                    all.append(DevGramLocale.text("… (обрезано)\n"));
                     break;
                 }
             }
             r.close();
-            return all.length() == 0 ? "(logcat пуст или недоступен)" : all.toString();
+            killer.interrupt();
         } catch (Throwable e) {
-            return "logcat недоступен: " + e;
+            all.append(DevGramLocale.text("logcat недоступен: ")).append(e).append('\n');
+        } finally {
+            if (p != null) {
+                try {
+                    p.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -998,6 +1776,48 @@ public class DevGramPlugins {
     }
 
     // Показать отчёт целиком в прокручиваемом выделяемом диалоге.
+    // DevGram: показывали ли уже уведомление о безопасном режиме в этом запуске.
+    private static volatile boolean safeModeNoticeShown = false;
+
+    // DevGram: уведомить пользователя, что включён безопасный режим (плагины отключены),
+    // с быстрым действием «Выключить режим». Показывается один раз за запуск.
+    public static void showSafeModeNotice() {
+        try {
+            if (!isSafeMode()) {
+                return;
+            }
+            org.telegram.ui.ActionBar.BaseFragment fr = org.telegram.ui.LaunchActivity.getSafeLastFragment();
+            android.app.Activity a = fr != null ? fr.getParentActivity() : null;
+            if (a == null) {
+                safeModeNoticeShown = false; // покажем позже, когда появится активность
+                return;
+            }
+            org.telegram.ui.ActionBar.AlertDialog.Builder b = new org.telegram.ui.ActionBar.AlertDialog.Builder(a);
+            b.setTitle(DevGramLocale.text("Безопасный режим включён"));
+            b.setMessage(DevGramLocale.text("Плагины сейчас отключены. Обычно режим включается автоматически после сбоя, чтобы приложение точно запустилось.\n\nНайдите и отключите проблемный плагин, затем выключите безопасный режим."));
+            b.setPositiveButton(DevGramLocale.text("Выключить режим"), (d, w) -> {
+                setFlag("safe_mode", false);
+                int n = reload();
+                if (flag("dev_mode", false)) {
+                    setDevServerEnabled(true);
+                }
+                try {
+                    org.telegram.ui.ActionBar.BaseFragment f2 = org.telegram.ui.LaunchActivity.getSafeLastFragment();
+                    if (f2 != null) {
+                        org.telegram.ui.Components.BulletinFactory.of(f2)
+                                .createSimpleBulletin(R.raw.contact_check,
+                                        DevGramLocale.text("Безопасный режим выключен. Загружено плагинов: ") + n).show();
+                    }
+                } catch (Throwable ignore) {
+                }
+            });
+            b.setNegativeButton(DevGramLocale.text("Оставить"), null);
+            b.show();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
     public static void showCrashDialog(String report) {
         try {
             org.telegram.ui.ActionBar.BaseFragment fr = org.telegram.ui.LaunchActivity.getSafeLastFragment();
@@ -1016,15 +1836,61 @@ public class DevGramPlugins {
             android.widget.ScrollView sv = new android.widget.ScrollView(a);
             sv.addView(tv);
             org.telegram.ui.ActionBar.AlertDialog.Builder b = new org.telegram.ui.ActionBar.AlertDialog.Builder(a);
-            b.setTitle("Отчёт о сбое");
+            b.setTitle(DevGramLocale.text("Отчёт о сбое"));
             b.setView(sv);
             b.setPositiveButton("OK", null);
-            b.setNeutralButton("Копировать", (d, w) -> {
+            b.setNeutralButton(DevGramLocale.text("Копировать"), (d, w) -> {
                 try {
                     copyToClipboard(report);
                 } catch (Throwable ignore) {
                 }
             });
+            b.show();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
+
+    // DevGram: показать общий лог плагинов (кнопка «Логи плагинов» в «Системе плагинов»).
+    public static void showPluginLogs() {
+        try {
+            org.telegram.ui.ActionBar.BaseFragment fr = org.telegram.ui.LaunchActivity.getSafeLastFragment();
+            android.app.Activity a = fr != null ? fr.getParentActivity() : null;
+            if (a == null) {
+                return;
+            }
+            String logs = pluginLogs();
+            if (logs == null || logs.trim().isEmpty()) {
+                logs = DevGramLocale.text("Логи пусты. Здесь появятся события загрузки и включения плагинов, а также ошибки хуков.");
+            }
+            final String shown = logs;
+            android.widget.TextView tv = new android.widget.TextView(a);
+            tv.setText(shown);
+            tv.setTextIsSelectable(true);
+            tv.setTypeface(android.graphics.Typeface.MONOSPACE);
+            tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 11);
+            tv.setTextColor(org.telegram.ui.ActionBar.Theme.getColor(org.telegram.ui.ActionBar.Theme.key_dialogTextBlack));
+            int pad = AndroidUtilities.dp(16);
+            tv.setPadding(pad, pad, pad, pad);
+            android.widget.ScrollView sv = new android.widget.ScrollView(a);
+            sv.addView(tv);
+            org.telegram.ui.ActionBar.AlertDialog.Builder b = new org.telegram.ui.ActionBar.AlertDialog.Builder(a);
+            String stats = "";
+            try {
+                stats = callPythonString("log_stats");
+            } catch (Throwable ignore) {
+            }
+            b.setTitle(stats == null || stats.isEmpty() ? DevGramLocale.text("Логи плагинов") : DevGramLocale.text("Логи плагинов · ") + stats);
+            b.setView(sv);
+            sv.post(() -> sv.fullScroll(android.view.View.FOCUS_DOWN));
+            b.setPositiveButton(DevGramLocale.text("Закрыть"), null);
+            b.setNeutralButton(DevGramLocale.text("Копировать"), (d, w) -> {
+                try {
+                    copyToClipboard(shown);
+                } catch (Throwable ignore) {
+                }
+            });
+            b.setNegativeButton(DevGramLocale.text("Очистить"), (d, w) -> clearPluginLogs());
             b.show();
         } catch (Throwable e) {
             FileLog.e(e);
@@ -1041,7 +1907,7 @@ public class DevGramPlugins {
             }
             java.io.File f = new java.io.File(dir, "devgram_crash.txt");
             if (!f.exists()) {
-                alert("Отчёт о сбое", "Сохранённых отчётов нет — приложение не падало.");
+                alert(DevGramLocale.text("Отчёт о сбое"), DevGramLocale.text("Сохранённых отчётов нет — приложение не падало."));
                 return;
             }
             java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
@@ -1057,16 +1923,120 @@ public class DevGramPlugins {
         }
     }
 
-    // ===== Xposed-хуки Java-методов (Pine) =====
+    // ===== Xposed-хуки Java-методов (AliuHook / LSPlant) =====
+    // AliuHook предоставляет Java Xposed API поверх LSPlant + Dobby:
+    // надёжная установка хуков на всех Android, хук инлайненных методов, method-replacement.
     private static volatile boolean hooksReady;
+
+    // Снятие хуков по плагину: на reload/выгрузку освобождаем все регистрации.
+    private static final java.util.Map<String, java.util.List<de.robv.android.xposed.XC_MethodHook.Unhook>>
+            pluginUnhooks = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, java.util.List<DGMethodHook>>
+            pluginHookCallbacks = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static void trackUnhook(String pluginId, de.robv.android.xposed.XC_MethodHook.Unhook unhook) {
+        if (unhook == null || pluginId == null) {
+            return;
+        }
+        pluginUnhooks.computeIfAbsent(pluginId, k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(unhook);
+    }
+
+    // Перехватил ли какой-нибудь плагин метод с таким именем в одном из классов (или их наследниках).
+    public static boolean hasHookOn(String methodName, Class<?>... classes) {
+        if (pluginUnhooks.isEmpty()) {
+            return false;
+        }
+        for (java.util.List<de.robv.android.xposed.XC_MethodHook.Unhook> list : pluginUnhooks.values()) {
+            for (de.robv.android.xposed.XC_MethodHook.Unhook u : list) {
+                java.lang.reflect.Member m = u.getHookedMethod();
+                if (m == null || !methodName.equals(m.getName())) {
+                    continue;
+                }
+                for (Class<?> c : classes) {
+                    if (m.getDeclaringClass().isAssignableFrom(c) || c.isAssignableFrom(m.getDeclaringClass())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Снять все хуки плагина (перед reload/выгрузкой), чтобы старые колбэки не висели.
+    public static void unhookPlugin(String pluginId) {
+        java.util.List<de.robv.android.xposed.XC_MethodHook.Unhook> list = pluginUnhooks.remove(pluginId);
+        if (list != null) {
+            for (de.robv.android.xposed.XC_MethodHook.Unhook u : list) {
+                try {
+                    u.unhook();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+        java.util.List<DGMethodHook> callbacks = pluginHookCallbacks.remove(pluginId);
+        if (callbacks != null) {
+            for (DGMethodHook callback : callbacks) {
+                callback.close();
+            }
+        }
+    }
+
+    /**
+     * Централизованная очистка: ни один колбэк старого экземпляра не должен пережить
+     * выключение, замену или удаление плагина. Метод публичный, потому что Python-загрузчик
+     * вызывает его между выгрузкой и повторной загрузкой.
+     */
+    public static void cleanupPluginRuntime(String pluginId) {
+        if (pluginId == null || pluginId.isEmpty()) {
+            return;
+        }
+        DevGramPluginWatchdog.cancelPlugin(pluginId);
+        closePendingCallbacks(pluginId);
+        unhookPlugin(pluginId);
+        DevGramPillStack.unregisterPluginPills(pluginId);
+        DevGramPanelTabs.unregister(pluginId);
+        closePersistentCallbacks(pluginId);
+    }
+
+    /** Аварийное отключение без входа в Python: используется, если плагин удерживает GIL. */
+    public static void forceDisableWithoutPython(String pluginId) {
+        if (pluginId == null || pluginId.isEmpty()) {
+            return;
+        }
+        prefs().edit().putBoolean("enabled_" + pluginId, false).commit();
+        cleanupPluginRuntime(pluginId);
+    }
+
+    /** Аварийное удаление файла зависшего плагина перед перезапуском процесса. */
+    public static void forceDeleteWithoutPython(String pluginId, String fileName) {
+        forceDisableWithoutPython(pluginId);
+        if (fileName == null || fileName.isEmpty()) {
+            fileName = prefs().getString("file_" + pluginId, "");
+        }
+        if (fileName == null || fileName.isEmpty() || !new File(fileName).getName().equals(fileName)) {
+            return;
+        }
+        try {
+            File file = new File(pluginsDir(), fileName);
+            if (file.isFile() && !file.delete()) {
+                FileLog.e(DevGramLocale.text("[DevGramPlugins] не удалось удалить зависший плагин: ") + fileName);
+            }
+            prefs().edit().remove("file_" + pluginId).apply();
+        } catch (Throwable e) {
+            FileLog.e(e);
+        }
+    }
 
     public static synchronized boolean initHooks() {
         if (hooksReady) {
             return true;
         }
         try {
-            top.canyie.pine.Pine.ensureInitialized();
-            hooksReady = top.canyie.pine.Pine.isInitialized();
+            // AliuHook: нативка (libaliuhook/liblsplant) грузится в static-блоке XposedBridge при
+            // первом обращении. Снимаем hidden-API ограничения и profile saver (стабильные хуки).
+            de.robv.android.xposed.XposedBridge.disableHiddenApiRestrictions();
+            de.robv.android.xposed.XposedBridge.disableProfileSaver();
+            hooksReady = true;
         } catch (Throwable e) {
             FileLog.e(e); // несовместимое устройство — хуки просто не работают, приложение живёт
             hooksReady = false;
@@ -1099,21 +2069,254 @@ public class DevGramPlugins {
                 member = m;
             }
             final String pid = pluginId;
-            top.canyie.pine.Pine.hook(member, new top.canyie.pine.callback.MethodHook() {
-                @Override
-                public void beforeCall(top.canyie.pine.Pine.CallFrame frame) {
-                    dispatchHook(pid, "before", frame);
-                }
+            // Деоптимизируем метод перед хуком — иначе инлайненные/оптимизированные методы ART
+            // могут не поймать хук. Деоптимизация делает установку хука стабильнее.
+            try {
+                de.robv.android.xposed.XposedBridge.deoptimizeMethod(member);
+            } catch (Throwable ignore) {
+            }
+            de.robv.android.xposed.XC_MethodHook.Unhook unhook = de.robv.android.xposed.XposedBridge.hookMethod(
+                    member, new de.robv.android.xposed.XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            dispatchHook(pid, "before", param);
+                        }
 
-                @Override
-                public void afterCall(top.canyie.pine.Pine.CallFrame frame) {
-                    dispatchHook(pid, "after", frame);
-                }
-            });
+                        @Override
+                        protected void afterHookedMethod(MethodHookParam param) {
+                            dispatchHook(pid, "after", param);
+                        }
+                    });
+            trackUnhook(pid, unhook);
             FileLog.d("[DevGramPlugins] hook: " + className + "." + methodName);
             return true;
         } catch (Throwable e) {
             FileLog.e(e);
+            return false;
+        }
+    }
+
+    // Резолв метода/конструктора по имени класса/метода/типов параметров.
+    private static java.lang.reflect.Member resolveMember(
+            String className, String methodName, List<String> paramTypeNames) throws Exception {
+        Class<?> clazz = ApplicationLoader.applicationContext.getClassLoader().loadClass(className);
+        Class<?>[] pts = new Class<?>[paramTypeNames == null ? 0 : paramTypeNames.size()];
+        for (int i = 0; i < pts.length; i++) {
+            pts[i] = resolveType(paramTypeNames.get(i));
+        }
+        if ("<init>".equals(methodName)) {
+            java.lang.reflect.Constructor<?> c = clazz.getDeclaredConstructor(pts);
+            c.setAccessible(true);
+            return c;
+        }
+        java.lang.reflect.Method m = clazz.getDeclaredMethod(methodName, pts);
+        m.setAccessible(true);
+        return m;
+    }
+
+    // ===== Полный хук-API: per-hook колбэки before/after/replace =====
+    // DGMethodHook держит Python-колбэки конкретного хука:
+    // своя before/after функция на каждый хук + полная подмена метода (replace).
+    static final class DGMethodHook extends de.robv.android.xposed.XC_MethodHook implements AutoCloseable {
+        private final String pluginId;
+        private final com.chaquo.python.PyObject before;
+        private final com.chaquo.python.PyObject after;
+        private final com.chaquo.python.PyObject replace;
+
+        DGMethodHook(String pluginId, int priority, com.chaquo.python.PyObject before,
+                com.chaquo.python.PyObject after, com.chaquo.python.PyObject replace) {
+            super(priority);
+            this.pluginId = pluginId;
+            this.before = before;
+            this.after = after;
+            this.replace = replace;
+        }
+
+        // Ошибка внутри хука → в «Логи плагинов» (уровень ERROR, тег плагина) + FileLog.
+        private void hookError(MethodHookParam param, Throwable t) {
+            FileLog.e(t);
+            try {
+                String where = (param != null && param.method != null) ? param.method.getName() : "?";
+                callPythonVoid("dg_log", "hook " + where + ": " + t, "ERROR", pluginId);
+            } catch (Throwable ignore) {
+            }
+        }
+
+        @Override
+        protected void beforeHookedMethod(MethodHookParam param) {
+            if (isSafeMode()) {
+                return;
+            }
+            long token = DevGramPluginWatchdog.onExecutionStarted(pluginId, pluginId, "");
+            try {
+                if (replace != null) {
+                    // Полная подмена: результат из python, оригинал не вызывается.
+                    try (com.chaquo.python.PyObject r = replace.call(param)) {
+                        param.setResult(r == null ? null : r.toJava(Object.class));
+                    }
+                    coerceResult(param);
+                    return;
+                }
+                if (before != null) {
+                    try (com.chaquo.python.PyObject ignored = before.call(param)) {
+                    }
+                    coerceArgs(param);
+                }
+            } catch (Throwable t) {
+                hookError(param, t);
+            } finally {
+                DevGramPluginWatchdog.onExecutionFinished(token);
+            }
+        }
+
+        @Override
+        protected void afterHookedMethod(MethodHookParam param) {
+            if (isSafeMode() || replace != null || after == null) {
+                return;
+            }
+            long token = DevGramPluginWatchdog.onExecutionStarted(pluginId, pluginId, "");
+            try {
+                try (com.chaquo.python.PyObject ignored = after.call(param)) {
+                }
+                coerceResult(param);
+            } catch (Throwable t) {
+                hookError(param, t);
+            } finally {
+                DevGramPluginWatchdog.onExecutionFinished(token);
+            }
+        }
+
+        @Override
+        public void close() {
+            java.util.Set<com.chaquo.python.PyObject> closed = java.util.Collections.newSetFromMap(
+                    new java.util.IdentityHashMap<>());
+            for (com.chaquo.python.PyObject callback : new com.chaquo.python.PyObject[]{before, after, replace}) {
+                if (callback == null || !closed.add(callback)) continue;
+                try {
+                    callback.close();
+                } catch (Throwable ignore) {
+                }
+            }
+        }
+    }
+
+    private static void trackHookCallbacks(String pluginId, DGMethodHook callbacks) {
+        if (pluginId == null || callbacks == null) return;
+        pluginHookCallbacks.computeIfAbsent(pluginId,
+                key -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(callbacks);
+    }
+
+    // Хук ОДНОГО метода/конструктора со своими python-колбэками (before/after/replace).
+    public static boolean hookCb(String pluginId, String className, String methodName,
+            List<String> paramTypeNames, com.chaquo.python.PyObject before,
+            com.chaquo.python.PyObject after, com.chaquo.python.PyObject replace, int priority) {
+        if (isSafeMode() || !initHooks()) {
+            new DGMethodHook(pluginId, priority, before, after, replace).close();
+            return false;
+        }
+        DGMethodHook callbacks = new DGMethodHook(pluginId, priority, before, after, replace);
+        try {
+            java.lang.reflect.Member member = resolveMember(className, methodName, paramTypeNames);
+            try {
+                de.robv.android.xposed.XposedBridge.deoptimizeMethod(member);
+            } catch (Throwable ignore) {
+            }
+            de.robv.android.xposed.XC_MethodHook.Unhook unhook = de.robv.android.xposed.XposedBridge.hookMethod(
+                    member, callbacks);
+            trackUnhook(pluginId, unhook);
+            trackHookCallbacks(pluginId, callbacks);
+            FileLog.d("[DevGramPlugins] hookCb: " + className + "." + methodName);
+            return true;
+        } catch (Throwable e) {
+            callbacks.close();
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    // Хук ВСЕХ перегрузок метода (или всех конструкторов, methodName="<init>") со своими колбэками.
+    public static int hookAllCb(String pluginId, String className, String methodName,
+            com.chaquo.python.PyObject before, com.chaquo.python.PyObject after,
+            com.chaquo.python.PyObject replace, int priority) {
+        if (isSafeMode() || !initHooks()) {
+            new DGMethodHook(pluginId, priority, before, after, replace).close();
+            return 0;
+        }
+        DGMethodHook cb = new DGMethodHook(pluginId, priority, before, after, replace);
+        try {
+            Class<?> clazz = ApplicationLoader.applicationContext.getClassLoader().loadClass(className);
+            java.util.Set<de.robv.android.xposed.XC_MethodHook.Unhook> unhooks;
+            if ("<init>".equals(methodName)) {
+                unhooks = de.robv.android.xposed.XposedBridge.hookAllConstructors(clazz, cb);
+            } else {
+                unhooks = de.robv.android.xposed.XposedBridge.hookAllMethods(clazz, methodName, cb);
+            }
+            for (de.robv.android.xposed.XC_MethodHook.Unhook u : unhooks) {
+                trackUnhook(pluginId, u);
+            }
+            if (unhooks.isEmpty()) {
+                cb.close();
+            } else {
+                trackHookCallbacks(pluginId, cb);
+            }
+            return unhooks.size();
+        } catch (Throwable e) {
+            cb.close();
+            FileLog.e(e);
+            return 0;
+        }
+    }
+
+    // Деоптимизировать метод вручную (чтобы инлайненные call-сайты пошли через него) — для плагинов.
+    public static boolean deoptimize(String className, String methodName, List<String> paramTypeNames) {
+        if (!initHooks()) {
+            return false;
+        }
+        try {
+            return de.robv.android.xposed.XposedBridge.deoptimizeMethod(
+                    resolveMember(className, methodName, paramTypeNames));
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    // ===== Утилиты AliuHook для плагинов =====
+    // Вызвать ОРИГИНАЛ метода в обход хуков — типично внутри before/replace-колбэка,
+    // чтобы условно выполнить оригинал и/или доработать его результат.
+    public static Object invokeOriginal(de.robv.android.xposed.XC_MethodHook.MethodHookParam param) throws Throwable {
+        return de.robv.android.xposed.XposedBridge.invokeOriginalMethod(
+                param.method, param.thisObject, param.args);
+    }
+
+    // Сделать final-класс наследуемым (для dynamic_proxy/подклассов из плагина).
+    public static boolean makeClassInheritable(String className) {
+        try {
+            return de.robv.android.xposed.XposedBridge.makeClassInheritable(
+                    ApplicationLoader.applicationContext.getClassLoader().loadClass(className));
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return false;
+        }
+    }
+
+    // Создать экземпляр класса БЕЗ вызова конструктора.
+    public static Object allocateInstance(String className) {
+        try {
+            return de.robv.android.xposed.XposedBridge.allocateInstance(
+                    ApplicationLoader.applicationContext.getClassLoader().loadClass(className));
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return null;
+        }
+    }
+
+    // Захукан ли метод сейчас.
+    public static boolean isMethodHooked(String className, String methodName, List<String> paramTypeNames) {
+        try {
+            return de.robv.android.xposed.XposedBridge.isHooked(
+                    resolveMember(className, methodName, paramTypeNames));
+        } catch (Throwable e) {
             return false;
         }
     }
@@ -1127,7 +2330,7 @@ public class DevGramPlugins {
 
     public static void refreshRequestHooks() {
         try {
-            wantsRequestHooksFlag = loader().callAttr("wants_request_hooks").toBoolean();
+            wantsRequestHooksFlag = callPythonBoolean("wants_request_hooks");
         } catch (Throwable e) {
             wantsRequestHooksFlag = false;
         }
@@ -1146,16 +2349,16 @@ public class DevGramPlugins {
             final Class<?> reqDelegate = Class.forName("org.telegram.tgnet.RequestDelegate");
             java.lang.reflect.Method m = cm.getDeclaredMethod("sendRequest", tlObject, reqDelegate);
             m.setAccessible(true);
-            top.canyie.pine.Pine.hook(m, new top.canyie.pine.callback.MethodHook() {
+            de.robv.android.xposed.XposedBridge.hookMethod(m, new de.robv.android.xposed.XC_MethodHook() {
                 @Override
-                public void beforeCall(top.canyie.pine.Pine.CallFrame frame) {
+                protected void beforeHookedMethod(MethodHookParam frame) {
                     if (!wantsRequestHooksFlag) return;
                     try {
                         final Object req = frame.args != null && frame.args.length > 0 ? frame.args[0] : null;
                         final String name = req != null ? req.getClass().getSimpleName() : "";
                         final int account = accountOfController(frame.thisObject);
                         // pre-хук: плагины видят исходящий запрос (могут менять поля объекта на месте)
-                        try { loader().callAttr("dispatch_request", account, name, req); } catch (Throwable ignore) {}
+                        try { callPythonVoid("dispatch_request", account, name, req); } catch (Throwable ignore) {}
                         // оборачиваем делегат ответа, чтобы поймать ответ/ошибку
                         final Object origDelegate = frame.args != null && frame.args.length > 1 ? frame.args[1] : null;
                         Object proxy = java.lang.reflect.Proxy.newProxyInstance(
@@ -1169,7 +2372,7 @@ public class DevGramPlugins {
                                             if (err != null) {
                                                 try { errText = String.valueOf(err.getClass().getField("text").get(err)); } catch (Throwable ignore) {}
                                             }
-                                            loader().callAttr("dispatch_response", account, name, resp, errText);
+                                            callPythonVoid("dispatch_response", account, name, resp, errText);
                                         } catch (Throwable ignore) {}
                                     }
                                     if (origDelegate != null) {
@@ -1231,9 +2434,20 @@ public class DevGramPlugins {
                                   java.util.List<String> overrideNames,
                                   java.util.List<String> argTypeNames,
                                   java.util.List<Object> args) {
-        if (isSafeMode()) {
+        return subclassForPlugin("", baseName, logic, overrideNames, argTypeNames, args);
+    }
+
+    public static Object subclassForPlugin(String pluginId, String baseName,
+                                  final com.chaquo.python.PyObject logic,
+                                  java.util.List<String> overrideNames,
+                                  java.util.List<String> argTypeNames,
+                                  java.util.List<Object> args) {
+        if (isSafeMode() || (pluginId != null && !pluginId.isEmpty() && !isPluginEnabled(pluginId))) {
+            if (pluginId != null && !pluginId.isEmpty()) closePyObjects(logic);
             return null;
         }
+        final PersistentCallbackRef callbackRef = pluginId == null || pluginId.isEmpty()
+                ? null : new PersistentCallbackRef(logic);
         try {
             final Class<?> base = ApplicationLoader.applicationContext.getClassLoader().loadClass(baseName);
             final java.util.HashSet<String> overrides = new java.util.HashSet<>(
@@ -1250,7 +2464,16 @@ public class DevGramPlugins {
                 if (!overrides.contains(name)) {
                     return com.android.dx.stock.ProxyBuilder.callSuper(proxy, method, mArgs);
                 }
+                if (callbackRef != null && !callbackRef.acquire()) {
+                    try {
+                        return com.android.dx.stock.ProxyBuilder.callSuper(proxy, method, mArgs);
+                    } catch (Throwable ignored) {
+                        Class<?> rt = method.getReturnType();
+                        return rt == void.class ? null : defaultValue(rt);
+                    }
+                }
                 currentSuper.get().push(new Object[]{proxy, method, mArgs});
+                long token = DevGramPluginWatchdog.onExecutionStarted(pluginId, pluginId, "");
                 try {
                     Object[] callArgs;
                     if (mArgs == null) {
@@ -1260,12 +2483,13 @@ public class DevGramPlugins {
                         callArgs[0] = proxy;
                         System.arraycopy(mArgs, 0, callArgs, 1, mArgs.length);
                     }
-                    com.chaquo.python.PyObject r = logic.callAttr(name, callArgs);
-                    Class<?> rt = method.getReturnType();
-                    if (rt == void.class) {
-                        return null;
+                    try (com.chaquo.python.PyObject r = logic.callAttr(name, callArgs)) {
+                        Class<?> rt = method.getReturnType();
+                        if (rt == void.class) {
+                            return null;
+                        }
+                        return r == null ? defaultValue(rt) : r.toJava(rt);
                     }
-                    return r == null ? defaultValue(rt) : r.toJava(rt);
                 } catch (Throwable e) {
                     FileLog.e(e);
                     try {
@@ -1275,17 +2499,22 @@ public class DevGramPlugins {
                         return rt == void.class ? null : defaultValue(rt);
                     }
                 } finally {
+                    DevGramPluginWatchdog.onExecutionFinished(token);
                     currentSuper.get().pop();
+                    if (callbackRef != null) callbackRef.release();
                 }
             };
 
-            return com.android.dx.stock.ProxyBuilder.forClass(base)
+            Object proxy = com.android.dx.stock.ProxyBuilder.forClass(base)
                     .dexCache(dexCache)
                     .constructorArgTypes(ctorTypes)
                     .constructorArgValues(ctorArgs)
                     .handler(handler)
                     .build();
+            trackPersistentCallback(pluginId, callbackRef);
+            return proxy;
         } catch (Throwable e) {
+            if (callbackRef != null) callbackRef.deactivate();
             FileLog.e(e);
             return null;
         }
@@ -1477,12 +2706,13 @@ public class DevGramPlugins {
             return; // безопасный режим — глушим хуки
         }
         try {
-            loader().callAttr("dispatch_hook", pluginId, phase, frame);
+            callPythonVoid("dispatch_hook", pluginId, phase, frame);
             // Chaquopy боксит python-int как Long, а метод может ждать int/short/float и т.п.
             // Приводим аргументы (после before) и результат (после after) к нужным типам —
-            // иначе Pine падает на invokeOriginalMethod: "argument has type int, got java.lang.Long".
-            if (frame instanceof top.canyie.pine.Pine.CallFrame) {
-                top.canyie.pine.Pine.CallFrame cf = (top.canyie.pine.Pine.CallFrame) frame;
+            // иначе падает на вызове оригинала: "argument has type int, got java.lang.Long".
+            if (frame instanceof de.robv.android.xposed.XC_MethodHook.MethodHookParam) {
+                de.robv.android.xposed.XC_MethodHook.MethodHookParam cf =
+                        (de.robv.android.xposed.XC_MethodHook.MethodHookParam) frame;
                 if ("before".equals(phase)) {
                     coerceArgs(cf);
                 } else {
@@ -1494,7 +2724,7 @@ public class DevGramPlugins {
     }
 
     // Привести элементы frame.args к типам параметров хукнутого метода.
-    private static void coerceArgs(top.canyie.pine.Pine.CallFrame cf) {
+    private static void coerceArgs(de.robv.android.xposed.XC_MethodHook.MethodHookParam cf) {
         try {
             Class<?>[] pts = paramTypesOf(cf.method);
             Object[] args = cf.args;
@@ -1509,7 +2739,7 @@ public class DevGramPlugins {
     }
 
     // Привести результат к типу возврата метода (если плагин подменил его числом «не того» бокса).
-    private static void coerceResult(top.canyie.pine.Pine.CallFrame cf) {
+    private static void coerceResult(de.robv.android.xposed.XC_MethodHook.MethodHookParam cf) {
         try {
             if (!(cf.method instanceof java.lang.reflect.Method)) {
                 return;
@@ -1552,14 +2782,21 @@ public class DevGramPlugins {
     // Перезагрузить все плагины из папки (без перезапуска приложения). Возвращает число плагинов.
     public static int reload() {
         try {
-            // Plugin pills belong to the current Python runtime and must not survive reload.
-            for (String row : listPlugins()) {
-                String[] parts = row.split("\u001f", -1);
-                if (parts.length > 0) DevGramPillStack.unregisterPluginPills(parts[0]);
+            // UI-колбэки принадлежат текущему Python runtime и не должны переживать reload.
+            DevGramPillStack.unregisterAllPluginPills();
+            DevGramPanelTabs.clear();
+            // Снять все хуки плагинов перед перезагрузкой — AliuHook требует явного unhook
+            // (иначе останутся висеть старые колбэки от предыдущей версии плагина).
+            for (String pid : new java.util.ArrayList<>(pluginUnhooks.keySet())) {
+                unhookPlugin(pid);
             }
             loaded = true;
-            int n = loader().callAttr("reload_all", pluginsDir().getAbsolutePath()).toInt();
+            int n;
+            try (PyObject result = loader().callAttr("reload_all", pluginsDir().getAbsolutePath())) {
+                n = result.toInt();
+            }
             refreshWantsUpdates();
+            refreshRequestHooks();
             return n;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -1570,8 +2807,10 @@ public class DevGramPlugins {
     /** Hot-reload one plugin, matching the development workflow of the Python SDK. */
     public static int reloadPlugin(String pluginId) {
         try {
-            DevGramPillStack.unregisterPluginPills(pluginId);
-            int n = loader().callAttr("reload_plugin", pluginId).toInt();
+            int n;
+            try (PyObject result = loader().callAttr("reload_plugin", pluginId)) {
+                n = result.toInt();
+            }
             if (n > 0) {
                 refreshWantsUpdates();
                 refreshRequestHooks();
@@ -1586,18 +2825,24 @@ public class DevGramPlugins {
     // Удалить плагин: файл + из реестра.
     public static boolean delete(String pluginId, String fileName) {
         try {
-            DevGramPillStack.unregisterPluginPills(pluginId);
             if (fileName != null && !fileName.isEmpty()) {
                 File f = new File(pluginsDir(), fileName);
                 if (f.exists()) {
                     f.delete();
                 }
             }
-            loader().callAttr("unload_plugin", pluginId);
+            try (PyObject ignored = loader().callAttr("unload_plugin", pluginId, true)) {
+            }
             // Для .dgplugin дочищаем распакованные файлы (.devgram/<id>); для .py — no-op.
-            loader().callAttr("delete_package_files", pluginId);
+            try (PyObject ignored = loader().callAttr("delete_package_files", pluginId)) {
+            }
+            cleanupPluginRuntime(pluginId);
+            prefs().edit().remove("file_" + pluginId).apply();
+            refreshWantsUpdates();
+            refreshRequestHooks();
             return true;
         } catch (Throwable e) {
+            cleanupPluginRuntime(pluginId);
             FileLog.e(e);
             return false;
         }
@@ -1661,9 +2906,9 @@ public class DevGramPlugins {
 
     // Подтянуть реестр проверенных хешей из облака (на старте).
     public static void fetchVerified() {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             try {
-                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(RTDB + "/plugins_verified.json").openConnection();
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(VERIFIED_BASE + "/plugins_verified.json").openConnection();
                 c.setConnectTimeout(15000);
                 c.setReadTimeout(15000);
                 if (c.getResponseCode() != 200) {
@@ -1686,7 +2931,7 @@ public class DevGramPlugins {
                     set.add(it.next().toLowerCase());
                 }
                 verifiedHashes = set;
-                FileLog.d("[DevGramPlugins] проверенных плагинов в реестре: " + set.size());
+                FileLog.d(DevGramLocale.text("[DevGramPlugins] проверенных плагинов в реестре: ") + set.size());
             } catch (Throwable e) {
                 FileLog.e(e);
             }
@@ -1712,8 +2957,8 @@ public class DevGramPlugins {
         set.add(hash);
         verifiedHashes = set;
         final String h = hash;
-        Utilities.globalQueue.postRunnable(() ->
-                httpVerified("PUT", RTDB + "/plugins_verified/" + h + ".json?auth=" + token, "\"verified\""));
+        NET_QUEUE.execute(() ->
+                httpVerified("PUT", VERIFIED_BASE + "/plugins_verified/" + h + ".json?auth=" + token, "\"verified\""));
         return true;
     }
 
@@ -1731,8 +2976,8 @@ public class DevGramPlugins {
         set.remove(hash);
         verifiedHashes = set;
         final String h = hash;
-        Utilities.globalQueue.postRunnable(() ->
-                httpVerified("DELETE", RTDB + "/plugins_verified/" + h + ".json?auth=" + token, null));
+        NET_QUEUE.execute(() ->
+                httpVerified("DELETE", VERIFIED_BASE + "/plugins_verified/" + h + ".json?auth=" + token, null));
         return true;
     }
 
@@ -1771,7 +3016,7 @@ public class DevGramPlugins {
 
     public static void fetchReviews(String pluginId, ReviewsCallback cb) {
         final String key = safeKey(pluginId == null ? "" : pluginId);
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             java.util.ArrayList<Review> result = new java.util.ArrayList<>();
             java.net.HttpURLConnection c = null;
             try {
@@ -1787,7 +3032,7 @@ public class DevGramPlugins {
                             if (o == null) continue;
                             Review r = new Review();
                             r.userId = o.optLong("userId");
-                            r.name = o.optString("name", "Пользователь");
+                            r.name = o.optString("name", DevGramLocale.text("Пользователь"));
                             r.text = o.optString("text", "");
                             r.rating = o.optInt("rating", 0);
                             r.date = o.optLong("date", 0);
@@ -1807,7 +3052,7 @@ public class DevGramPlugins {
 
     public static void saveReview(String pluginId, int rating, String text, BoolCallback cb) {
         long userId = myId();
-        String name = "Пользователь";
+        String name = DevGramLocale.text("Пользователь");
         TLRPC.User user = MessagesController.getInstance(UserConfig.selectedAccount).getUser(userId);
         if (user != null) name = UserObject.getUserName(user);
         try {
@@ -1820,7 +3065,7 @@ public class DevGramPlugins {
             o.put("ownerUid", firebaseAnonUid());
             String url = RTDB + "/plugin_reviews/" + safeKey(pluginId) + "/" + userId + ".json";
             String body = o.toString();
-            Utilities.globalQueue.postRunnable(() -> {
+            NET_QUEUE.execute(() -> {
                 boolean ok = httpVerified("PUT", url, body);
                 if (ok) refreshReviewStats(pluginId);
                 AndroidUtilities.runOnUIThread(() -> cb.onResult(ok));
@@ -1831,7 +3076,7 @@ public class DevGramPlugins {
     }
 
     public static void deleteOwnReview(String pluginId, BoolCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             boolean ok = httpVerified("DELETE", RTDB + "/plugin_reviews/" + safeKey(pluginId) + "/" + myId() + ".json", null);
             if (ok) refreshReviewStats(pluginId);
             AndroidUtilities.runOnUIThread(() -> cb.onResult(ok));
@@ -1844,7 +3089,7 @@ public class DevGramPlugins {
             AndroidUtilities.runOnUIThread(() -> cb.onResult(false));
             return;
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             boolean ok = httpVerified("DELETE", RTDB + "/plugin_reviews/" + safeKey(pluginId) + "/" + reviewUserId + ".json", null);
             if (ok) refreshReviewStats(pluginId);
             AndroidUtilities.runOnUIThread(() -> cb.onResult(ok));
@@ -1906,7 +3151,7 @@ public class DevGramPlugins {
             org.json.JSONObject update = new org.json.JSONObject();
             update.put("plugin_review_reports/" + key, o);
             update.put("plugin_review_report_receipts/" + safeKey(pluginId) + "/" + reviewUserId + "/" + ownerUid, receipt);
-            Utilities.globalQueue.postRunnable(() -> {
+            NET_QUEUE.execute(() -> {
                 boolean ok = httpVerified("PATCH", RTDB + "/.json?auth=" + token, update.toString());
                 AndroidUtilities.runOnUIThread(() -> cb.onResult(ok));
             });
@@ -1916,7 +3161,7 @@ public class DevGramPlugins {
     }
 
     public static void hasReportedReview(String pluginId, long reviewUserId, BoolCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             boolean reported = false;
             java.net.HttpURLConnection c = null;
             try {
@@ -1965,7 +3210,7 @@ public class DevGramPlugins {
             org.json.JSONObject update = new org.json.JSONObject();
             update.put("plugin_reports/" + key, o);
             update.put("plugin_report_receipts/" + safeKey(pluginId == null ? "" : pluginId) + "/" + ownerUid, receipt);
-            Utilities.globalQueue.postRunnable(() -> {
+            NET_QUEUE.execute(() -> {
                 boolean ok = httpVerified("PATCH", RTDB + "/.json?auth=" + token, update.toString());
                 AndroidUtilities.runOnUIThread(() -> cb.onResult(ok));
             });
@@ -1973,7 +3218,7 @@ public class DevGramPlugins {
     }
 
     public static void hasReportedPlugin(String pluginId, BoolCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             boolean reported = false;
             java.net.HttpURLConnection c = null;
             try {
@@ -2000,7 +3245,12 @@ public class DevGramPlugins {
         });
     }
 
-    private static void appendPluginHistory(String pluginId, String action, String details, long actorId, String actorName) {
+    // token — токен модератора (RTDB-правило на /plugin_history требует именно admin/mod auth).
+    // Раньше запрос уходил вообще без ?auth= и сервер всегда отклонял запись (403) — история
+    // модераторских действий по факту никогда не сохранялась. Вызовы от обычного пользователя
+    // (заявка на публикацию) токена не имеют — передают null, запись как и раньше не пишется:
+    // это ограничение самого правила (история — только для admin/mod), а не баг этого вызова.
+    private static void appendPluginHistory(String pluginId, String action, String details, long actorId, String actorName, String token) {
         try {
             org.json.JSONObject o = new org.json.JSONObject();
             o.put("action", action);
@@ -2009,7 +3259,11 @@ public class DevGramPlugins {
             o.put("actorName", actorName == null ? "" : actorName);
             o.put("date", System.currentTimeMillis());
             String key = System.currentTimeMillis() + "_" + Math.abs((action + actorId).hashCode());
-            httpVerified("PUT", RTDB + "/plugin_history/" + safeKey(pluginId) + "/" + key + ".json", o.toString());
+            String url = RTDB + "/plugin_history/" + safeKey(pluginId) + "/" + key + ".json";
+            if (token != null && !token.isEmpty()) {
+                url += "?auth=" + token;
+            }
+            httpVerified("PUT", url, o.toString());
         } catch (Throwable e) {
             FileLog.e(e);
         }
@@ -2024,7 +3278,7 @@ public class DevGramPlugins {
 
     public static void fetchPluginHistory(String pluginId, HistoryCallback cb) {
         final String id = safeKey(pluginId == null ? "" : pluginId);
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             java.util.ArrayList<HistoryEntry> result = new java.util.ArrayList<>();
             java.net.HttpURLConnection c = null;
             try {
@@ -2057,7 +3311,7 @@ public class DevGramPlugins {
     public interface ReportsCallback { void onResult(java.util.ArrayList<ReviewReport> items); }
 
     public static void fetchReviewReports(ReportsCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             java.util.ArrayList<ReviewReport> result = new java.util.ArrayList<>();
             java.net.HttpURLConnection c = null;
             try {
@@ -2089,7 +3343,7 @@ public class DevGramPlugins {
     }
     public interface PluginReportsCallback { void onResult(java.util.ArrayList<PluginReport> items); }
     public static void fetchPluginReports(PluginReportsCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             java.util.ArrayList<PluginReport> result = new java.util.ArrayList<>(); java.net.HttpURLConnection c = null;
             try {
                 String token = DevGramBadges.getAdminToken();
@@ -2110,24 +3364,24 @@ public class DevGramPlugins {
     }
     public static boolean resolvePluginReport(PluginReport report, boolean hidePlugin, String reason) {
         String token=DevGramBadges.getAdminToken(); if(token==null||report==null)return false;
-        final String why=reason==null?"":reason.trim();Utilities.globalQueue.postRunnable(()->{ if(hidePlugin) { try { org.json.JSONObject o=new org.json.JSONObject(); o.put("hidden",true);o.put("reason",why);o.put("date",System.currentTimeMillis()); httpVerified("PUT",RTDB+"/plugins_hidden/"+safeKey(report.pluginId)+".json?auth="+token,o.toString()); httpVerified("PATCH",RTDB+"/plugins_catalog/"+safeKey(report.pluginId)+".json?auth="+token,"{\"visible\":false}"); }catch(Throwable e){FileLog.e(e);} } notifyPluginUser(report.reporterId,hidePlugin?"plugin_report_accepted":"plugin_report_rejected",hidePlugin?"Жалоба подтверждена":"Жалоба отклонена",why,report.pluginId,token);httpVerified("DELETE",RTDB+"/plugin_reports/"+report.key+".json?auth="+token,null); }); return true;
+        final String why=reason==null?"":reason.trim();NET_QUEUE.execute(()->{ if(hidePlugin) { try { org.json.JSONObject o=new org.json.JSONObject(); o.put("hidden",true);o.put("reason",why);o.put("date",System.currentTimeMillis()); httpVerified("PUT",RTDB+"/plugins_hidden/"+safeKey(report.pluginId)+".json?auth="+token,o.toString()); httpVerified("PATCH",RTDB+"/plugins_catalog/"+safeKey(report.pluginId)+".json?auth="+token,"{\"visible\":false}"); }catch(Throwable e){FileLog.e(e);} } notifyPluginUser(report.reporterId,hidePlugin?"plugin_report_accepted":"plugin_report_rejected",hidePlugin?DevGramLocale.text("Жалоба подтверждена"):DevGramLocale.text("Жалоба отклонена"),why,report.pluginId,token);httpVerified("DELETE",RTDB+"/plugin_reports/"+report.key+".json?auth="+token,null); }); return true;
     }
-    public static boolean resolvePluginReport(PluginReport report,boolean hidePlugin){return resolvePluginReport(report,hidePlugin,hidePlugin?"Нарушение подтверждено":"Нарушение не подтверждено");}
-    public static boolean resolvePluginReport(PluginReport report,int action,String reason){String token=DevGramBadges.getAdminToken();if(token==null||report==null)return false;final String why=reason==null?"":reason.trim();Utilities.globalQueue.postRunnable(()->{if(action>0){try{org.json.JSONObject o=new org.json.JSONObject();o.put("hidden",true);o.put("reason",why);o.put("date",System.currentTimeMillis());o.put("blocked",action==2);httpVerified("PUT",RTDB+"/plugins_hidden/"+safeKey(report.pluginId)+".json?auth="+token,o.toString());String raw=readNode(RTDB+"/plugins_catalog/"+safeKey(report.pluginId)+".json");httpVerified("PATCH",RTDB+"/plugins_catalog/"+safeKey(report.pluginId)+".json?auth="+token,"{\"visible\":false}");if(action==2&&raw!=null&&!raw.isEmpty()&&!"null".equals(raw)){String source=new org.json.JSONObject(raw).optString("source","");String hash=sha256(source);if(!hash.isEmpty())httpVerified("PUT",RTDB+"/plugins_blocked/"+hash+".json?auth="+token,"\"blocked\"");}}catch(Throwable e){FileLog.e(e);}}notifyPluginUser(report.reporterId,action>0?"plugin_report_accepted":"plugin_report_rejected",action>0?"Жалоба подтверждена":"Жалоба отклонена",why,report.pluginId,token);httpVerified("DELETE",RTDB+"/plugin_reports/"+report.key+".json?auth="+token,null);});return true;}
+    public static boolean resolvePluginReport(PluginReport report,boolean hidePlugin){return resolvePluginReport(report,hidePlugin,hidePlugin?DevGramLocale.text("Нарушение подтверждено"):DevGramLocale.text("Нарушение не подтверждено"));}
+    public static boolean resolvePluginReport(PluginReport report,int action,String reason){String token=DevGramBadges.getAdminToken();if(token==null||report==null)return false;final String why=reason==null?"":reason.trim();NET_QUEUE.execute(()->{if(action>0){try{org.json.JSONObject o=new org.json.JSONObject();o.put("hidden",true);o.put("reason",why);o.put("date",System.currentTimeMillis());o.put("blocked",action==2);httpVerified("PUT",RTDB+"/plugins_hidden/"+safeKey(report.pluginId)+".json?auth="+token,o.toString());String raw=readNode(RTDB+"/plugins_catalog/"+safeKey(report.pluginId)+".json");httpVerified("PATCH",RTDB+"/plugins_catalog/"+safeKey(report.pluginId)+".json?auth="+token,"{\"visible\":false}");if(action==2&&raw!=null&&!raw.isEmpty()&&!"null".equals(raw)){String source=new org.json.JSONObject(raw).optString("source","");String hash=sha256(source);if(!hash.isEmpty())httpVerified("PUT",RTDB+"/plugins_blocked/"+hash+".json?auth="+token,"\"blocked\"");}}catch(Throwable e){FileLog.e(e);}}notifyPluginUser(report.reporterId,action>0?"plugin_report_accepted":"plugin_report_rejected",action>0?DevGramLocale.text("Жалоба подтверждена"):DevGramLocale.text("Жалоба отклонена"),why,report.pluginId,token);httpVerified("DELETE",RTDB+"/plugin_reports/"+report.key+".json?auth="+token,null);});return true;}
 
     public static boolean resolveReviewReport(ReviewReport report, boolean deleteReview, String reason) {
         String token = DevGramBadges.getAdminToken(); if (token == null || report == null) return false;
-        final String why=reason==null?"":reason.trim();Utilities.globalQueue.postRunnable(() -> {
+        final String why=reason==null?"":reason.trim();NET_QUEUE.execute(() -> {
             if (deleteReview) {
                 httpVerified("DELETE", RTDB + "/plugin_reviews/" + safeKey(report.pluginId) + "/" + report.reviewUserId + ".json?auth=" + token, null);
                 refreshReviewStats(report.pluginId);
             }
-            notifyPluginUser(report.reporterId,deleteReview?"review_report_accepted":"review_report_rejected",deleteReview?"Отзыв удалён по жалобе":"Жалоба на отзыв отклонена",why,report.pluginId,token);
+            notifyPluginUser(report.reporterId,deleteReview?"review_report_accepted":"review_report_rejected",deleteReview?DevGramLocale.text("Отзыв удалён по жалобе"):DevGramLocale.text("Жалоба на отзыв отклонена"),why,report.pluginId,token);
             httpVerified("DELETE", RTDB + "/plugin_review_reports/" + report.key + ".json?auth=" + token, null);
         });
         return true;
     }
-    public static boolean resolveReviewReport(ReviewReport report,boolean deleteReview){return resolveReviewReport(report,deleteReview,deleteReview?"Нарушение подтверждено":"Нарушение не подтверждено");}
+    public static boolean resolveReviewReport(ReviewReport report,boolean deleteReview){return resolveReviewReport(report,deleteReview,deleteReview?DevGramLocale.text("Нарушение подтверждено"):DevGramLocale.text("Нарушение не подтверждено"));}
 
     private static String readHttp(java.io.InputStream in) throws Exception {
         java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(in, java.nio.charset.StandardCharsets.UTF_8));
@@ -2138,7 +3392,7 @@ public class DevGramPlugins {
         return sb.toString().trim();
     }
     static String readPublicHttp(java.io.InputStream in) throws Exception { return readHttp(in); }
-    private static void notifyPluginUser(long userId,String type,String title,String reason,String pluginId,String token){if(userId<=0||token==null)return;try{org.json.JSONObject o=new org.json.JSONObject();o.put("type",type);o.put("title",title);o.put("message",(pluginId==null||pluginId.isEmpty()?"":"Плагин: "+pluginId+"\n")+"Причина: "+(reason==null||reason.isEmpty()?"не указана":reason));o.put("pluginId",pluginId==null?"":pluginId);o.put("reason",reason==null?"":reason);o.put("date",System.currentTimeMillis());String key=System.currentTimeMillis()+"_"+Math.abs((type+pluginId+userId).hashCode());httpVerified("PUT",RTDB+"/plugin_user_notifications/"+userId+"/"+key+".json?auth="+token,o.toString());}catch(Throwable e){FileLog.e(e);}}
+    private static void notifyPluginUser(long userId,String type,String title,String reason,String pluginId,String token){if(userId<=0||token==null)return;try{org.json.JSONObject o=new org.json.JSONObject();o.put("type",type);o.put("title",title);o.put("message",(pluginId==null||pluginId.isEmpty()?"":DevGramLocale.text("Плагин: ")+pluginId+"\n")+DevGramLocale.text("Причина: ")+(reason==null||reason.isEmpty()?DevGramLocale.text("не указана"):reason));o.put("pluginId",pluginId==null?"":pluginId);o.put("reason",reason==null?"":reason);o.put("date",System.currentTimeMillis());String key=System.currentTimeMillis()+"_"+Math.abs((type+pluginId+userId).hashCode());httpVerified("PUT",RTDB+"/plugin_user_notifications/"+userId+"/"+key+".json?auth="+token,o.toString());}catch(Throwable e){FileLog.e(e);}}
 
     // Забрать опубликованный каталог.
     public static void fetchCatalog(final CatalogCallback cb) {
@@ -2153,7 +3407,7 @@ public class DevGramPlugins {
     }
 
     private static void refreshCatalogReviewStats(java.util.ArrayList<CatalogEntry> entries, CatalogCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             java.net.HttpURLConnection c = null;
             try {
                 c = (java.net.HttpURLConnection) new java.net.URL(RTDB + "/plugin_reviews.json").openConnection();
@@ -2189,7 +3443,7 @@ public class DevGramPlugins {
         });
     }
     public static void fetchCatalogEntry(String pluginId, CatalogCallback cb) {
-        final String key=safeKey(pluginId==null?"":pluginId);Utilities.globalQueue.postRunnable(()->{java.util.ArrayList<CatalogEntry> out=new java.util.ArrayList<>();try{String raw=readNode(RTDB+"/plugins_catalog/"+key+".json");if(raw!=null&&!raw.isEmpty()&&!"null".equals(raw)){org.json.JSONObject o=new org.json.JSONObject(raw);CatalogEntry e=new CatalogEntry();e.id=o.optString("id",key);e.name=o.optString("name",e.id);e.author=o.optString("author","");e.version=o.optString("version","");e.desc=o.optString("desc","");e.icon=o.optString("icon","");e.channel=o.optString("channel","");e.source=o.optString("source","");e.filter=o.optString("filter","");e.rating=o.optDouble("rating",0);e.reviews=o.optInt("reviews",0);e.submitterId=o.optLong("submitterId",0);e.submittedAt=o.optLong("submittedAt",0);e.updatedAt=o.optLong("updatedAt",0);e.visible=o.optBoolean("visible",true);e.isPackage=o.optBoolean("isPackage",false);e.packageSize=o.optLong("packageSize",0);e.packageSha=o.optString("packageSha","");e.packageChat=o.optLong("packageChat",0);e.packageMsg=o.optInt("packageMsg",0);out.add(e);}}catch(Throwable ex){FileLog.e(ex);}AndroidUtilities.runOnUIThread(()->cb.onResult(out));});
+        final String key=safeKey(pluginId==null?"":pluginId);NET_QUEUE.execute(()->{java.util.ArrayList<CatalogEntry> out=new java.util.ArrayList<>();try{String raw=readNode(RTDB+"/plugins_catalog/"+key+".json");if(raw!=null&&!raw.isEmpty()&&!"null".equals(raw)){org.json.JSONObject o=new org.json.JSONObject(raw);CatalogEntry e=new CatalogEntry();e.id=o.optString("id",key);e.name=o.optString("name",e.id);e.author=o.optString("author","");e.version=o.optString("version","");e.desc=o.optString("desc","");e.icon=o.optString("icon","");e.channel=o.optString("channel","");e.source=o.optString("source","");e.filter=o.optString("filter","");e.rating=o.optDouble("rating",0);e.reviews=o.optInt("reviews",0);e.submitterId=o.optLong("submitterId",0);e.submittedAt=o.optLong("submittedAt",0);e.updatedAt=o.optLong("updatedAt",0);e.visible=o.optBoolean("visible",true);e.isPackage=o.optBoolean("isPackage",false);e.packageSize=o.optLong("packageSize",0);e.packageSha=o.optString("packageSha","");e.packageChat=o.optLong("packageChat",0);e.packageMsg=o.optInt("packageMsg",0);out.add(e);}}catch(Throwable ex){FileLog.e(ex);}AndroidUtilities.runOnUIThread(()->cb.onResult(out));});
     }
 
     // Забрать заявки на модерацию.
@@ -2224,7 +3478,7 @@ public class DevGramPlugins {
 
     // Общий загрузчик списка CatalogEntry из узла RTDB (catalog / pending).
     private static void fetchEntries(final String node, final CatalogCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             final java.util.ArrayList<CatalogEntry> list = new java.util.ArrayList<>();
             java.net.HttpURLConnection c = null;
             try {
@@ -2312,7 +3566,7 @@ public class DevGramPlugins {
             return;
         }
         final String key = safeKey(id.trim());
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             int status = 0;
             if (nodeHasKey("plugins_pending", key)) status = 1;
             else if (catalogEntryIsVisible(key)) status = 2;
@@ -2327,7 +3581,7 @@ public class DevGramPlugins {
 
     public static void canWithdrawPending(String id, BoolCallback cb) {
         final String key = safeKey(id == null ? "" : id);
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             boolean allowed = false;
             java.net.HttpURLConnection c = null;
             try {
@@ -2354,7 +3608,7 @@ public class DevGramPlugins {
                 cb.onResult(false);
                 return;
             }
-            Utilities.globalQueue.postRunnable(() -> {
+            NET_QUEUE.execute(() -> {
                 boolean ok = httpVerified("DELETE", RTDB + "/plugins_pending/" + safeKey(id) + ".json", null);
                 AndroidUtilities.runOnUIThread(() -> cb.onResult(ok));
             });
@@ -2367,7 +3621,7 @@ public class DevGramPlugins {
 
     public static void fetchRejectionReason(String id, StringCallback cb) {
         final String key = safeKey(id == null ? "" : id);
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             String reason = "";
             java.net.HttpURLConnection c = null;
             try {
@@ -2389,7 +3643,7 @@ public class DevGramPlugins {
     }
 
     public static void clearRejectedForResubmit(String id) {
-        Utilities.globalQueue.postRunnable(() ->
+        NET_QUEUE.execute(() ->
                 httpVerified("DELETE", RTDB + "/plugins_rejected/" + safeKey(id) + ".json", null));
     }
 
@@ -2427,6 +3681,7 @@ public class DevGramPlugins {
     private static org.json.JSONObject entryJson(CatalogEntry e) throws Exception {
         org.json.JSONObject o = new org.json.JSONObject();
         o.put("id", e.id);
+        o.put("storageKey", safeKey(e.id));
         o.put("name", e.name);
         o.put("author", e.author);
         o.put("version", e.version);
@@ -2458,23 +3713,23 @@ public class DevGramPlugins {
     }
 
     public static String validateCatalogEntry(CatalogEntry e) {
-        if (e == null) return "Пустая заявка";
-        if (e.id == null || !e.id.matches("[a-zA-Z0-9_.\\-]{2,64}")) return "ID: 2–64 символа, только буквы, цифры, _ . и -";
-        if (e.name == null || e.name.trim().length() < 2) return "Укажите название плагина";
-        if (e.version == null || e.version.trim().isEmpty()) return "Укажите версию плагина";
-        if (e.author == null || e.author.trim().isEmpty()) return "Укажите автора плагина";
+        if (e == null) return DevGramLocale.text("Пустая заявка");
+        if (e.id == null || !e.id.matches("[a-zA-Z0-9_.\\-]{2,64}")) return DevGramLocale.text("ID: 2–64 символа, только буквы, цифры, _ . и -");
+        if (e.name == null || e.name.trim().length() < 2) return DevGramLocale.text("Укажите название плагина");
+        if (e.version == null || e.version.trim().isEmpty()) return DevGramLocale.text("Укажите версию плагина");
+        if (e.author == null || e.author.trim().isEmpty()) return DevGramLocale.text("Укажите автора плагина");
         if (e.isPackage) {
-            // .dgplugin-пакет: исходника нет, бинарь хостится в архиве. Проверяем размер (лимит валидатора 32 МБ).
-            if (e.packageSize <= 0) return "Пустой пакет";
-            if (e.packageSize > 32L * 1024 * 1024) return "Пакет больше 32 МБ";
+            // .dgplugin-пакет: исходника нет, бинарь хостится в архиве.
+            // DevGram: лимит размера пакета снят (нужны большие нативные плагины, напр. VPN-ядро).
+            if (e.packageSize <= 0) return DevGramLocale.text("Пустой пакет");
             return "";
         }
-        if (e.source == null || e.source.trim().isEmpty()) return "Исходник плагина пуст";
-        if (e.source.length() > 1024 * 1024) return "Плагин больше 1 МБ";
-        if (parseMeta(e.source).isEmpty()) return "Не удалось разобрать метаданные или синтаксис плагина";
+        if (e.source == null || e.source.trim().isEmpty()) return DevGramLocale.text("Исходник плагина пуст");
+        // DevGram: лимит размера исходника плагина снят.
+        if (parseMeta(e.source).isEmpty()) return DevGramLocale.text("Не удалось разобрать метаданные или синтаксис плагина");
         String lower = e.source.toLowerCase(java.util.Locale.US);
         if (lower.contains("import subprocess") || lower.contains("from subprocess") || lower.contains("os.system(")) {
-            return "Запрещён запуск системных команд (subprocess/os.system)";
+            return DevGramLocale.text("Запрещён запуск системных команд (subprocess/os.system)");
         }
         return "";
     }
@@ -2501,10 +3756,12 @@ public class DevGramPlugins {
             e.submitterUid = firebaseAnonUid();
             final String body = entryJson(e).toString();
             final String key = safeKey(e.id);
-            Utilities.globalQueue.postRunnable(() ->
+            NET_QUEUE.execute(() ->
             {
-                httpVerified("PUT", RTDB + "/plugins_pending/" + key + ".json", body);
-                appendPluginHistory(e.id, e.update ? "update_submitted" : "submitted", e.version, e.submitterId, e.submitterName);
+                // Правило /plugins_pending требует auth != null и submitterUid === auth.uid,
+                // поэтому пишем с анонимным токеном (его uid = firebaseAnonUid() = submitterUid).
+                httpVerified("PUT", RTDB + "/plugins_pending/" + key + ".json?auth=" + firebaseAnonToken(), body);
+                appendPluginHistory(e.id, e.update ? "update_submitted" : "submitted", e.version, e.submitterId, e.submitterName, null);
             });
             return 1;
         } catch (Throwable ex) {
@@ -2518,7 +3775,7 @@ public class DevGramPlugins {
         if (e == null || e.id == null || e.id.isEmpty()) { AndroidUtilities.runOnUIThread(() -> cb.onResult(0)); return; }
         if (isBlocked(e.source)) { AndroidUtilities.runOnUIThread(() -> cb.onResult(-1)); return; }
         if (!validateCatalogEntry(e).isEmpty()) { AndroidUtilities.runOnUIThread(() -> cb.onResult(-2)); return; }
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             int result = 0;
             try {
                 long userId = myId();
@@ -2530,11 +3787,22 @@ public class DevGramPlugins {
                 if (e.submitterUid != null && !e.submitterUid.isEmpty()) {
                     String key = safeKey(e.id);
                     boolean written = false;
+                    String anonToken = firebaseAnonToken(); // auth для правила /plugins_pending
                     for (int attempt = 0; attempt < 3 && !written; attempt++) {
-                        written = httpVerified("PUT", RTDB + "/plugins_pending/" + key + ".json", entryJson(e).toString());
+                        if (attempt > 0) {
+                            // Firebase ID tokens expire after roughly an hour. Retrying with the
+                            // same rejected token can never succeed, so refresh it and keep the
+                            // submitter UID in sync with the token used for this write.
+                            anonToken = firebaseAnonToken(true);
+                            e.submitterUid = firebaseAnonUid == null ? "" : firebaseAnonUid;
+                        }
+                        if (anonToken == null || anonToken.isEmpty() || e.submitterUid.isEmpty()) {
+                            continue;
+                        }
+                        written = httpVerified("PUT", RTDB + "/plugins_pending/" + key + ".json?auth=" + anonToken, entryJson(e).toString());
                     }
                     if (written && nodeHasKey("plugins_pending", key)) {
-                        appendPluginHistory(e.id, e.update ? "update_submitted" : "submitted", e.version, e.submitterId, e.submitterName);
+                        appendPluginHistory(e.id, e.update ? "update_submitted" : "submitted", e.version, e.submitterId, e.submitterName, null);
                         result = 1;
                     }
                 }
@@ -2554,20 +3822,20 @@ public class DevGramPlugins {
             final String body = entryJson(e).toString();
             final String key = safeKey(e.id);
             final String hash = sha256(e.source == null ? "" : e.source);
-            Utilities.globalQueue.postRunnable(() -> {
+            NET_QUEUE.execute(() -> {
                 String previous = readNode(RTDB + "/plugins_catalog/" + key + ".json");
                 if (previous != null && !previous.isEmpty() && !"null".equals(previous))
                     httpVerified("PUT", RTDB + "/plugin_backups/" + key + "/" + System.currentTimeMillis() + ".json?auth=" + token, previous);
                 httpVerified("PUT", RTDB + "/plugins_catalog/" + key + ".json?auth=" + token, body);
                 if (!hash.isEmpty()) {
-                    httpVerified("PUT", RTDB + "/plugins_verified/" + hash + ".json?auth=" + token, "\"verified\"");
+                    httpVerified("PUT", VERIFIED_BASE + "/plugins_verified/" + hash + ".json?auth=" + token, "\"verified\"");
                     java.util.Set<String> set = new java.util.HashSet<>(verifiedHashes);
                     set.add(hash);
                     verifiedHashes = set;
                 }
                 httpVerified("DELETE", RTDB + "/plugins_pending/" + key + ".json?auth=" + token, null);
                 httpVerified("DELETE", RTDB + "/plugins_rejected/" + key + ".json?auth=" + token, null);
-                appendPluginHistory(e.id, "approved", e.version, myId(), "Модератор");
+                appendPluginHistory(e.id, "approved", e.version, myId(), DevGramLocale.text("Модератор"), token);
             });
             return true;
         } catch (Throwable ex) {
@@ -2582,7 +3850,7 @@ public class DevGramPlugins {
         String raw = readNode(RTDB + "/plugin_backups/" + safeKey(pluginId) + "/" + safeKey(backupKey) + ".json");
         if (raw == null || raw.isEmpty() || "null".equals(raw)) return false;
         final String key = safeKey(pluginId);
-        Utilities.globalQueue.postRunnable(() -> { httpVerified("PUT", RTDB + "/plugins_catalog/" + key + ".json?auth=" + token, raw); appendPluginHistory(pluginId, "rollback", backupKey, myId(), "Модератор"); });
+        NET_QUEUE.execute(() -> { httpVerified("PUT", RTDB + "/plugins_catalog/" + key + ".json?auth=" + token, raw); appendPluginHistory(pluginId, "rollback", backupKey, myId(), DevGramLocale.text("Модератор"), token); });
         return true;
     }
 
@@ -2605,7 +3873,7 @@ public class DevGramPlugins {
             set.add(hash);
             blocked = set;
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             httpVerified("DELETE", RTDB + "/plugins_pending/" + key + ".json?auth=" + token, null);
             try {
                 org.json.JSONObject rejected = entryJson(e);
@@ -2618,8 +3886,8 @@ public class DevGramPlugins {
             if (hash != null) {
                 httpVerified("PUT", RTDB + "/plugins_blocked/" + hash + ".json?auth=" + token, "\"blocked\"");
             }
-            appendPluginHistory(e.id, block ? "rejected_blocked" : "rejected", reason, myId(), "Модератор");
-            notifyPluginUser(e.submitterId,"publication_rejected","Публикация отклонена",reason,e.id,token);
+            appendPluginHistory(e.id, block ? "rejected_blocked" : "rejected", reason, myId(), DevGramLocale.text("Модератор"), token);
+            notifyPluginUser(e.submitterId,"publication_rejected",DevGramLocale.text("Публикация отклонена"),reason,e.id,token);
         });
         return true;
     }
@@ -2636,10 +3904,10 @@ public class DevGramPlugins {
             return false;
         }
         final String safe = safeKey(pluginId);
-        Utilities.globalQueue.postRunnable(() -> {httpVerified("DELETE", RTDB + "/plugins_catalog/" + safe + ".json?auth=" + token, null);notifyPluginUser(entry.submitterId,"plugin_deleted","Плагин удалён из каталога",reason,entry.id,token);appendPluginHistory(entry.id,"deleted",reason,myId(),"Модератор");});
+        NET_QUEUE.execute(() -> {httpVerified("DELETE", RTDB + "/plugins_catalog/" + safe + ".json?auth=" + token, null);notifyPluginUser(entry.submitterId,"plugin_deleted",DevGramLocale.text("Плагин удалён из каталога"),reason,entry.id,token);appendPluginHistory(entry.id,"deleted",reason,myId(),DevGramLocale.text("Модератор"),token);});
         return true;
     }
-    public static boolean catalogDelete(String pluginId){CatalogEntry e=new CatalogEntry();e.id=pluginId;return catalogDelete(e,"Удалено модератором");}
+    public static boolean catalogDelete(String pluginId){CatalogEntry e=new CatalogEntry();e.id=pluginId;return catalogDelete(e,DevGramLocale.text("Удалено модератором"));}
 
     // Удалить плагин из каталога командой + НАВСЕГДА заблокировать его файл (по хешу исходника),
     // чтобы больше нельзя было опубликовать. source — исходник удаляемого плагина.
@@ -2656,16 +3924,16 @@ public class DevGramPlugins {
             set.add(hash);
             blocked = set;
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             httpVerified("DELETE", RTDB + "/plugins_catalog/" + safe + ".json?auth=" + token, null);
             if (hash != null) {
                 httpVerified("PUT", RTDB + "/plugins_blocked/" + hash + ".json?auth=" + token, "\"blocked\"");
             }
-            notifyPluginUser(entry.submitterId,"plugin_deleted_blocked","Плагин удалён и заблокирован",reason,entry.id,token);appendPluginHistory(entry.id,"deleted_blocked",reason,myId(),"Модератор");
+            notifyPluginUser(entry.submitterId,"plugin_deleted_blocked",DevGramLocale.text("Плагин удалён и заблокирован"),reason,entry.id,token);appendPluginHistory(entry.id,"deleted_blocked",reason,myId(),DevGramLocale.text("Модератор"),token);
         });
         return true;
     }
-    public static boolean catalogDeleteAndBlock(String pluginId,String source){CatalogEntry e=new CatalogEntry();e.id=pluginId;e.source=source;return catalogDeleteAndBlock(e,"Удалено и заблокировано модератором");}
+    public static boolean catalogDeleteAndBlock(String pluginId,String source){CatalogEntry e=new CatalogEntry();e.id=pluginId;e.source=source;return catalogDeleteAndBlock(e,DevGramLocale.text("Удалено и заблокировано модератором"));}
 
     // ---- модераторы каталога (/moderators/{uid} = {"email":..,"tg":<telegram_id>}) ----
     // Модератор привязан к Telegram-ID: кнопка модерации показывается только владельцу этого ID
@@ -2687,7 +3955,7 @@ public class DevGramPlugins {
     }
 
     public static void fetchModerators(final ModeratorsCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             final java.util.ArrayList<Moderator> list = new java.util.ArrayList<>();
             final java.util.Set<String> uids = new java.util.HashSet<>();
             final java.util.Set<Long> tgs = new java.util.HashSet<>();
@@ -2774,7 +4042,7 @@ public class DevGramPlugins {
     public static void addModerator(String email, String password, long tgId, DevGramBadges.Callback cb) {
         String token = DevGramBadges.getAdminToken();
         if (token == null) {
-            cb.onResult(false, "нужен вход главного админа");
+            cb.onResult(false, DevGramLocale.text("нужен вход главного админа"));
             return;
         }
         DevGramBadges.signUpModerator(email, password, (uid, err) -> {
@@ -2784,7 +4052,7 @@ public class DevGramPlugins {
             }
             final String em = email;
             final long tg = tgId;
-            Utilities.globalQueue.postRunnable(() -> {
+            NET_QUEUE.execute(() -> {
                 boolean saved = false;
                 try {
                     org.json.JSONObject o = new org.json.JSONObject();
@@ -2796,7 +4064,7 @@ public class DevGramPlugins {
                 }
                 if (!saved) {
                     AndroidUtilities.runOnUIThread(() -> cb.onResult(false,
-                            "аккаунт создан, но право модератора не сохранилось. Войдите главным администратором и повторите"));
+                            DevGramLocale.text("аккаунт создан, но право модератора не сохранилось. Войдите главным администратором и повторите")));
                     return;
                 }
                 java.util.Set<String> setU = new java.util.HashSet<>(moderatorUids);
@@ -2827,7 +4095,7 @@ public class DevGramPlugins {
             return;
         }
         modNotifyCached = enabled;
-        Utilities.globalQueue.postRunnable(() ->
+        NET_QUEUE.execute(() ->
                 httpVerified("PUT", RTDB + "/mod_notify/" + uid + ".json?auth=" + token, enabled ? "true" : "false"));
     }
 
@@ -2837,7 +4105,7 @@ public class DevGramPlugins {
         if (uid == null) {
             return;
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             java.net.HttpURLConnection c = null;
             try {
                 c = (java.net.HttpURLConnection) new java.net.URL(RTDB + "/mod_notify/" + uid + ".json").openConnection();
@@ -2860,17 +4128,17 @@ public class DevGramPlugins {
     public static void removeModerator(String uid, DevGramBadges.Callback cb) {
         String token = DevGramBadges.getAdminToken();
         if (token == null || uid == null || uid.isEmpty()) {
-            if (cb != null) cb.onResult(false, "нужен вход главного администратора");
+            if (cb != null) cb.onResult(false, DevGramLocale.text("нужен вход главного администратора"));
             return;
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             boolean removed = httpVerified("DELETE", RTDB + "/moderators/" + uid + ".json?auth=" + token, null);
             if (!removed) {
-                if (cb != null) AndroidUtilities.runOnUIThread(() -> cb.onResult(false, "Firebase не удалил право модератора"));
+                if (cb != null) AndroidUtilities.runOnUIThread(() -> cb.onResult(false, DevGramLocale.text("Firebase не удалил право модератора")));
                 return;
             }
             fetchModerators(list -> {
-                if (cb != null) cb.onResult(list != null, list != null ? null : "не удалось обновить список модераторов");
+                if (cb != null) cb.onResult(list != null, list != null ? null : DevGramLocale.text("не удалось обновить список модераторов"));
             });
         });
     }
@@ -2887,7 +4155,7 @@ public class DevGramPlugins {
     }
 
     public static void fetchBlocked() {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             java.net.HttpURLConnection c = null;
             try {
                 c = (java.net.HttpURLConnection) new java.net.URL(RTDB + "/plugins_blocked.json").openConnection();
@@ -2923,7 +4191,7 @@ public class DevGramPlugins {
     }
 
     public static void fetchFilters(final FiltersCallback cb) {
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             final java.util.ArrayList<String> list = new java.util.ArrayList<>();
             java.net.HttpURLConnection c = null;
             try {
@@ -2973,7 +4241,7 @@ public class DevGramPlugins {
         final String key = Integer.toHexString(nm.hashCode() & 0x7fffffff);
         try {
             final String body = org.json.JSONObject.quote(nm);
-            Utilities.globalQueue.postRunnable(() -> {
+            NET_QUEUE.execute(() -> {
                 boolean ok = httpVerified("PUT", RTDB + "/plugins_filters/" + key + ".json?auth=" + token, body);
                 AndroidUtilities.runOnUIThread(() -> callback.run(ok));
             });
@@ -2995,7 +4263,7 @@ public class DevGramPlugins {
             String value = filter == null ? "" : filter.trim();
             if (!value.isEmpty() && unique.add(value)) array.put(value);
         }
-        Utilities.globalQueue.postRunnable(() -> {
+        NET_QUEUE.execute(() -> {
             boolean ok = httpVerified("PUT", RTDB + "/plugins_filters.json?auth=" + token, array.toString());
             AndroidUtilities.runOnUIThread(() -> callback.run(ok));
         });
@@ -3007,18 +4275,46 @@ public class DevGramPlugins {
             return false;
         }
         final String key = Integer.toHexString(name.trim().hashCode() & 0x7fffffff);
-        Utilities.globalQueue.postRunnable(() ->
+        NET_QUEUE.execute(() ->
                 httpVerified("DELETE", RTDB + "/plugins_filters/" + key + ".json?auth=" + token, null));
         return true;
     }
 
-    // Установлен ли уже плагин с таким id (по файлу в папке).
+    // DevGram: файл установленного плагина (.dgplugin приоритетно, затем .py/.plugin) или null.
+    // Нужен для «Обновить в каталоге»: берём локально обновлённый автором файл.
+    public static File pluginInstalledFile(String pluginId) {
+        if (pluginId == null || pluginId.isEmpty()) {
+            return null;
+        }
+        String safe = pluginId.replaceAll("[^a-zA-Z0-9_\\-]", "_");
+        File dir = pluginsDir();
+        File pkg = new File(dir, safe + ".dgplugin");
+        if (pkg.isFile()) return pkg;
+        File py = new File(dir, safe + ".py");
+        if (py.isFile()) return py;
+        File pl = new File(dir, safe + ".plugin");
+        if (pl.isFile()) return pl;
+        return null;
+    }
+
+    // Установлен ли уже плагин с таким id (обычный исходник или пакет .dgplugin).
     public static boolean isInstalled(String pluginId) {
         if (pluginId == null || pluginId.isEmpty()) {
             return false;
         }
         String safe = pluginId.replaceAll("[^a-zA-Z0-9_\\-]", "_");
-        return new File(pluginsDir(), safe + ".py").exists();
+        File dir = pluginsDir();
+        if (new File(dir, safe + ".py").isFile()
+                || new File(dir, safe + ".plugin").isFile()
+                || new File(dir, safe + ".dgplugin").isFile()) {
+            return true;
+        }
+        // Поддерживаем плагины, добавленные до унификации имён файлов.
+        for (String row : listPlugins()) {
+            String[] fields = row.split("\u001f", -1);
+            if (fields.length > 0 && pluginId.equals(fields[0])) return true;
+        }
+        return false;
     }
 
     private static boolean httpVerified(String method, String urlStr, String body) {
@@ -3051,8 +4347,20 @@ public class DevGramPlugins {
 
     private static String firebaseAnonUid() { firebaseAnonToken(); return firebaseAnonUid == null ? "" : firebaseAnonUid; }
 
-    private static synchronized String firebaseAnonToken() {
-        if (firebaseAnonToken != null) return firebaseAnonToken;
+    // Package-private (не private): переиспользуется из DevGramStreaks для авторизации
+    // запросов к /streaks (тот же анонимный Firebase-аккаунт на пользователя устройства).
+    static synchronized String firebaseAnonToken() {
+        return firebaseAnonToken(false);
+    }
+
+    private static synchronized String firebaseAnonToken(boolean forceRefresh) {
+        long nowMs = System.currentTimeMillis();
+        if (!forceRefresh && firebaseAnonToken != null
+                && firebaseAnonTokenExpiresAt > nowMs + 60_000L) {
+            return firebaseAnonToken;
+        }
+        firebaseAnonToken = null;
+        firebaseAnonTokenExpiresAt = 0L;
         java.net.HttpURLConnection c = null;
         try {
             String savedRefresh = prefs().getString("firebase_refresh", null);
@@ -3067,6 +4375,8 @@ public class DevGramPlugins {
                     org.json.JSONObject refreshed = new org.json.JSONObject(raw);
                     firebaseAnonToken = refreshed.optString("id_token", null);
                     firebaseAnonUid = refreshed.optString("user_id", null);
+                    long expiresIn = refreshed.optLong("expires_in", 3600L);
+                    firebaseAnonTokenExpiresAt = System.currentTimeMillis() + Math.max(60L, expiresIn) * 1000L;
                     String nextRefresh = refreshed.optString("refresh_token", savedRefresh);
                     prefs().edit().putString("firebase_refresh", nextRefresh).putString("firebase_uid", firebaseAnonUid).apply();
                     return firebaseAnonToken;
@@ -3084,6 +4394,8 @@ public class DevGramPlugins {
                 org.json.JSONObject created = new org.json.JSONObject(raw);
                 firebaseAnonToken = created.optString("idToken", null);
                 firebaseAnonUid = created.optString("localId", null);
+                long expiresIn = created.optLong("expiresIn", 3600L);
+                firebaseAnonTokenExpiresAt = System.currentTimeMillis() + Math.max(60L, expiresIn) * 1000L;
                 prefs().edit().putString("firebase_refresh", created.optString("refreshToken", "")).putString("firebase_uid", firebaseAnonUid).apply();
             }
         } catch (Throwable e) { FileLog.e(e); } finally { if (c != null) c.disconnect(); }
@@ -3124,7 +4436,7 @@ public class DevGramPlugins {
         while (true) {
             java.net.HttpURLConnection conn = null;
             try {
-                conn = (java.net.HttpURLConnection) new java.net.URL(RTDB + "/plugins_verified.json").openConnection();
+                conn = (java.net.HttpURLConnection) new java.net.URL(VERIFIED_BASE + "/plugins_verified.json").openConnection();
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(90000);
@@ -3189,8 +4501,20 @@ public class DevGramPlugins {
             return "";
         }
         try {
-            PyObject r = loader().callAttr("parse_meta", source);
-            return r == null ? "" : r.toString();
+            return callPythonString("parse_meta", source);
+        } catch (Throwable e) {
+            FileLog.e(e);
+            return "";
+        }
+    }
+
+    // Для какого клиента плагин, если не для DevGram ("exteraGram"), иначе "".
+    public static String foreignPlatform(String source) {
+        if (source == null) {
+            return "";
+        }
+        try {
+            return callPythonString("foreign_platform", source);
         } catch (Throwable e) {
             FileLog.e(e);
             return "";
@@ -3212,9 +4536,9 @@ public class DevGramPlugins {
             w.write(source);
             w.close();
             loaded = true; // реестр активен
-            int n = loader().callAttr("load_from_file", f.getAbsolutePath()).toInt();
+            int n = callPythonInt("load_from_file", f.getAbsolutePath());
             if (n > 0 && !enable && pluginId != null && !pluginId.isEmpty()) {
-                loader().callAttr("set_enabled", pluginId, false);
+                callPythonVoid("set_enabled", pluginId, false);
             }
             return n > 0;
         } catch (Throwable e) {
@@ -3230,11 +4554,10 @@ public class DevGramPlugins {
         File dst = null;
         try {
             File src = new File(sourcePath);
-            PyObject validation = loader().callAttr("validate_package", sourcePath);
-            if (validation != null && !validation.toString().isEmpty()) return false;
+            String validation = callPythonString("validate_package", sourcePath);
+            if (!validation.isEmpty()) return false;
             if (pluginId == null || pluginId.isEmpty()) {
-                PyObject meta = loader().callAttr("package_meta", sourcePath);
-                String raw = meta == null ? "" : meta.toString();
+                String raw = callPythonString("package_meta", sourcePath);
                 pluginId = raw.isEmpty() ? "package" : raw.split("\u001f", -1)[0];
             }
             String safe = pluginId.replaceAll("[^a-zA-Z0-9_\\-]", "_");
@@ -3256,16 +4579,16 @@ public class DevGramPlugins {
                 return false;
             }
             loaded = true;
-            int count = loader().callAttr("load_from_file", dst.getAbsolutePath()).toInt();
+            int count = callPythonInt("load_from_file", dst.getAbsolutePath());
             if (count <= 0) {
                 dst.delete();
                 if (backup.exists() && backup.renameTo(dst)) {
-                    try { loader().callAttr("load_from_file", dst.getAbsolutePath()); } catch (Throwable restoreError) { FileLog.e(restoreError); }
+                    try { callPythonVoid("load_from_file", dst.getAbsolutePath()); } catch (Throwable restoreError) { FileLog.e(restoreError); }
                 }
                 return false;
             }
             if (backup.exists()) backup.delete();
-            if (count > 0 && !enable && pluginId != null) loader().callAttr("set_enabled", pluginId, false);
+            if (count > 0 && !enable && pluginId != null) callPythonVoid("set_enabled", pluginId, false);
             return count > 0;
         } catch (Throwable e) {
             FileLog.e(e);
@@ -3273,7 +4596,7 @@ public class DevGramPlugins {
             if (backup != null && backup.exists()) {
                 if (dst != null) dst.delete();
                 if (backup.renameTo(dst)) {
-                    try { loader().callAttr("load_from_file", dst.getAbsolutePath()); } catch (Throwable restoreError) { FileLog.e(restoreError); }
+                    try { callPythonVoid("load_from_file", dst.getAbsolutePath()); } catch (Throwable restoreError) { FileLog.e(restoreError); }
                 }
             }
             return false;
@@ -3282,18 +4605,16 @@ public class DevGramPlugins {
 
     public static String packageValidationError(String sourcePath) {
         try {
-            PyObject result = loader().callAttr("validate_package", sourcePath);
-            return result == null ? "Пакет повреждён" : result.toString();
+            return callPythonString("validate_package", sourcePath);
         } catch (Throwable e) {
             FileLog.e(e);
-            return "Не удалось проверить пакет";
+            return DevGramLocale.text("Не удалось проверить пакет");
         }
     }
 
     public static String packageMeta(String sourcePath) {
         try {
-            PyObject result = loader().callAttr("package_meta", sourcePath);
-            return result == null ? "" : result.toString();
+            return callPythonString("package_meta", sourcePath);
         } catch (Throwable e) { FileLog.e(e); return ""; }
     }
 

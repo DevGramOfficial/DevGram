@@ -33,6 +33,7 @@
 #include "NativeByteBuffer.h"
 #include "BuffersStorage.h"
 #include "Connection.h"
+#include "TLSHello.h"
 #include <random>
 
 #ifndef EPOLLRDHUP
@@ -40,414 +41,6 @@
 #endif
 
 #define MAX_GREASE 8
-
-static BIGNUM *get_y2(BIGNUM *x, const BIGNUM *mod, BN_CTX *big_num_context) {
-    // returns y^2 = x^3 + 486662 * x^2 + x
-    BIGNUM *y = BN_dup(x);
-    assert(y != NULL);
-    BIGNUM *coef = BN_new();
-    BN_set_word(coef, 486662);
-    BN_mod_add(y, y, coef, mod, big_num_context);
-    BN_mod_mul(y, y, x, mod, big_num_context);
-    BN_one(coef);
-    BN_mod_add(y, y, coef, mod, big_num_context);
-    BN_mod_mul(y, y, x, mod, big_num_context);
-    BN_clear_free(coef);
-    return y;
-}
-
-static BIGNUM *get_double_x(BIGNUM *x, const BIGNUM *mod, BN_CTX *big_num_context) {
-    // returns x_2 =(x^2 - 1)^2/(4*y^2)
-    BIGNUM *denominator = get_y2(x, mod, big_num_context);
-    assert(denominator != NULL);
-    BIGNUM *coef = BN_new();
-    BN_set_word(coef, 4);
-    BN_mod_mul(denominator, denominator, coef, mod, big_num_context);
-
-    BIGNUM *numerator = BN_new();
-    assert(numerator != NULL);
-    BN_mod_mul(numerator, x, x, mod, big_num_context);
-    BN_one(coef);
-    BN_mod_sub(numerator, numerator, coef, mod, big_num_context);
-    BN_mod_mul(numerator, numerator, numerator, mod, big_num_context);
-
-    BN_mod_inverse(denominator, denominator, mod, big_num_context);
-    BN_mod_mul(numerator, numerator, denominator, mod, big_num_context);
-
-    BN_clear_free(coef);
-    BN_clear_free(denominator);
-    return numerator;
-}
-
-static void generate_key_ml_kem_768(unsigned char *key) {
-    constexpr uint32_t Q = 3329;
-    constexpr int N = 384;
-
-    std::vector<uint32_t> values(N * 2);
-    RAND_bytes(reinterpret_cast<unsigned char*>(values.data()),values.size() * sizeof(uint32_t));
-
-    for (int i = 0; i < N; ++i) {
-        uint32_t a = values[i * 2]     % Q;
-        uint32_t b = values[i * 2 + 1] % Q;
-
-        key[i * 3 + 0] = static_cast<unsigned char>(a & 0xFFu);
-        key[i * 3 + 1] = static_cast<unsigned char>((a >> 8) | ((b & 0x0Fu) << 4));
-        key[i * 3 + 2] = static_cast<unsigned char>(b >> 4);
-    }
-
-    RAND_bytes(key + 1152, 32);
-}
-
-static void generate_public_key(unsigned char *key) {
-    BIGNUM *mod = NULL;
-    BN_hex2bn(&mod, "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed");
-    BIGNUM *pow = NULL;
-    BN_hex2bn(&pow, "3ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6");
-    BN_CTX *big_num_context = BN_CTX_new();
-    assert(big_num_context != NULL);
-
-    BIGNUM *x = BN_new();
-    while (1) {
-        RAND_bytes(key, 32);
-        key[31] &= 127;
-        BN_bin2bn(key, 32, x);
-        assert(x != NULL);
-        BN_mod_mul(x, x, x, mod, big_num_context);
-
-        BIGNUM *y = get_y2(x, mod, big_num_context);
-
-        BIGNUM *r = BN_new();
-        BN_mod_exp(r, y, pow, mod, big_num_context);
-        BN_clear_free(y);
-        if (BN_is_one(r)) {
-            BN_clear_free(r);
-            break;
-        }
-        BN_clear_free(r);
-    }
-
-    int i;
-    for (i = 0; i < 3; i++) {
-        BIGNUM *x2 = get_double_x(x, mod, big_num_context);
-        BN_clear_free(x);
-        x = x2;
-    }
-
-    int num_size = BN_num_bytes(x);
-    assert(num_size <= 32);
-    memset(key, '\0', 32 - num_size);
-    BN_bn2bin(x, key + (32 - num_size));
-    for (i = 0; i < 16; i++) {
-        unsigned char t = key[i];
-        key[i] = key[31 - i];
-        key[31 - i] = t;
-    }
-
-    BN_clear_free(x);
-    BN_CTX_free(big_num_context);
-    BN_clear_free(pow);
-    BN_clear_free(mod);
-}
-
-class TlsHello {
-public:
-
-    TlsHello() {
-        RAND_bytes(grease, MAX_GREASE);
-        for (int a = 0; a < MAX_GREASE; a++) {
-            grease[a] = (uint8_t) ((grease[a] & 0xf0) + 0x0A);
-        }
-        for (size_t i = 1; i < MAX_GREASE; i += 2) {
-            if (grease[i] == grease[i + 1]) {
-                grease[i] ^= 0x10;
-            }
-        }
-    }
-
-    struct Op {
-        enum class Type {
-            String, Random, K, M, P, E, Zero, Domain, Grease, BeginScope, EndScope, Permutation
-        };
-        Type type;
-        size_t length;
-        int seed;
-        std::string data;
-        std::vector<std::vector<Op>> entities;
-
-        static Op string(const char str[], size_t len) {
-            Op res;
-            res.type = Type::String;
-            res.data = std::string(str, len);
-            return res;
-        }
-
-        static Op random(size_t length) {
-            Op res;
-            res.type = Type::Random;
-            res.length = length;
-            return res;
-        }
-
-        static Op K() {
-            Op res;
-            res.type = Type::K;
-            res.length = 32;
-            return res;
-        }
-
-        static Op E() {
-            Op res;
-            res.type = Type::E;
-            return res;
-        }
-
-        static Op M() {
-            Op res;
-            res.type = Type::M;
-            return res;
-        }
-
-        static Op P() {
-            Op res;
-            res.type = Type::P;
-            return res;
-        }
-
-        static Op zero(size_t length) {
-            Op res;
-            res.type = Type::Zero;
-            res.length = length;
-            return res;
-        }
-
-        static Op domain() {
-            Op res;
-            res.type = Type::Domain;
-            return res;
-        }
-
-        static Op grease(int seed) {
-            Op res;
-            res.type = Type::Grease;
-            res.seed = seed;
-            return res;
-        }
-
-        static Op begin_scope() {
-            Op res;
-            res.type = Type::BeginScope;
-            return res;
-        }
-
-        static Op end_scope() {
-            Op res;
-            res.type = Type::EndScope;
-            return res;
-        }
-
-        static Op permutation(std::vector<std::vector<Op>> entities) {
-            Op res;
-            res.type = Type::Permutation;
-            res.entities = std::move(entities);
-            return res;
-        }
-
-    };
-
-    static const TlsHello &getDefault() {
-        static TlsHello result = [] {
-            TlsHello res;
-            res.ops = {
-                    Op::string("\x16\x03\x01", 3),
-                    Op::begin_scope(),
-                    Op::string("\x01\x00", 2),
-                    Op::begin_scope(),
-                    Op::string("\x03\x03", 2),
-                    Op::zero(32),
-                    Op::string("\x20", 1),
-                    Op::random(32),
-                    Op::string("\x00\x20", 2),
-                    Op::grease(0),
-                    Op::string("\x13\x01\x13\x02\x13\x03\xc0\x2b\xc0\x2f\xc0\x2c\xc0\x30\xcc\xa9\xcc\xa8\xc0\x13\xc0\x14\x00\x9c\x00\x9d\x00\x2f\x00\x35\x01\x00", 32),
-                    Op::begin_scope(),
-                    Op::grease(2),
-                    Op::string("\x00\x00", 2),
-                    Op::permutation({
-                        {
-                            Op::string("\x00\x00", 2),
-                            Op::begin_scope(),
-                            Op::begin_scope(),
-                            Op::string("\x00", 1),
-                            Op::begin_scope(),
-                            Op::domain(),
-                            Op::end_scope(),
-                            Op::end_scope(),
-                            Op::end_scope()
-                        },
-                        { Op::string("\x00\x05\x00\x05\x01\x00\x00\x00\x00",9) },
-                        {
-                            Op::string("\x00\x0a\x00\x0c\x00\x0a", 6),
-                            Op::grease(4),
-                            Op::string("\x11\xec\x00\x1d\x00\x17\x00\x18", 8)
-                        },
-                        { Op::string("\x00\x0b\x00\x02\x01\x00", 6) },
-                        { Op::string("\x00\x0d\x00\x12\x00\x10\x04\x03\x08\x04\x04\x01\x05\x03\x08\x05\x05\x01\x08\x06\x06\x01",22) },
-                        { Op::string("\x00\x10\x00\x0e\x00\x0c\x02\x68\x32\x08\x68\x74\x74\x70\x2f\x31\x2e\x31", 18) },
-                        { Op::string("\x00\x12\x00\x00", 4) },
-                        { Op::string("\x00\x17\x00\x00", 4) },
-                        { Op::string("\x00\x1b\x00\x03\x02\x00\x02", 7) },
-                        { Op::string("\x00\x23\x00\x00", 4) },
-                        {
-                            Op::string("\x00\x2b\x00\x07\x06", 5),
-                            Op::grease(6),
-                            Op::string("\x03\x04\x03\x03", 4)
-                        },
-                        { Op::string("\x00\x2d\x00\x02\x01\x01", 6) },
-                        {
-                            Op::string("\x00\x33\x04\xef\x04\xed", 6),
-                            Op::grease(4),
-                            Op::string("\x00\x01\x00\x11\xec\x04\xc0", 7),
-                            Op::M(),
-                            Op::K(),
-                            Op::string("\x00\x1d\x00\x20", 4),
-                            Op::K(),
-                        },
-                        { Op::string("\x44\xcd\x00\x05\x00\x03\x02\x68\x32", 9) },
-                        {
-                            Op::string("\xfe\x0d", 2),
-                            Op::begin_scope(),
-                            Op::string("\x00\x00\x01\x00\x01", 5),
-                            Op::random(1),
-                            Op::string("\x00\x20", 2),
-                            Op::random(32),
-                            Op::begin_scope(),
-                            Op::E(),
-                            Op::end_scope(),
-                            Op::end_scope()
-                        },
-                        { Op::string("\xff\x01\x00\x01\x00", 5) }
-                    }),
-                    Op::grease(3),
-                    Op::string("\x00\x01\x00", 3),
-                    Op::P(),
-                    Op::end_scope(),
-                    Op::end_scope(),
-                    Op::end_scope()
-            };
-            return res;
-        }();
-        return result;
-    }
-
-    uint32_t writeToBuffer(uint8_t *data) {
-        uint32_t offset = 0;
-        for (auto op : ops) {
-            writeOp(op, data, offset);
-        }
-        return offset;
-    }
-
-    void setDomain(std::string value) {
-        domain = std::move(value);
-    }
-
-private:
-    std::vector<Op> ops;
-    uint8_t grease[MAX_GREASE];
-    std::vector<size_t> scopeOffset;
-    std::string domain;
-
-    void writeOp(const TlsHello::Op &op, uint8_t *data, uint32_t &offset) {
-        using Type = TlsHello::Op::Type;
-        switch (op.type) {
-            case Type::String:
-                memcpy(data + offset, op.data.data(), op.data.size());
-                offset += op.data.size();
-                break;
-            case Type::Random:
-                RAND_bytes(data + offset, (size_t) op.length);
-                offset += op.length;
-                break;
-            case Type::K:
-                generate_public_key(data + offset);
-                offset += op.length;
-                break;
-            case Type::M:
-                generate_key_ml_kem_768(data + offset);
-                offset += 1184;
-                break;
-            case Type::Zero:
-                std::memset(data + offset, 0, op.length);
-                offset += op.length;
-                break;
-            case Type::Domain: {
-                size_t size = domain.size();
-                if (size > 253) {
-                    size = 253;
-                }
-                memcpy(data + offset, domain.data(), size);
-                offset += size;
-                break;
-            }
-            case Type::Grease: {
-                data[offset] = grease[op.seed];
-                data[offset + 1] = grease[op.seed];
-                offset += 2;
-                break;
-            }
-            case Type::BeginScope:
-                scopeOffset.push_back(offset);
-                offset += 2;
-                break;
-            case Type::EndScope: {
-                auto begin_offset = scopeOffset.back();
-                scopeOffset.pop_back();
-                size_t size = offset - begin_offset - 2;
-                data[begin_offset] = static_cast<uint8_t>((size >> 8) & 0xff);
-                data[begin_offset + 1] = static_cast<uint8_t>(size & 0xff);
-                break;
-            }
-            case Type::E: {
-                size_t r = rand() % 4;
-                size_t length = (r == 0 ? 144 :
-                                (r == 1 ? 176 :
-                                (r == 2 ? 208 : 240)));
-                RAND_bytes(data + offset, (size_t) length);
-                offset += length;
-                break;
-            }
-            case Type::P: {
-                auto length = offset;
-                if (length <= 513) {
-                    writeOp(Op::string("\x00\x15", 2), data, offset);
-                    writeOp(Op::begin_scope(), data, offset);
-                    writeOp(Op::zero(513 - length), data, offset);
-                    writeOp(Op::end_scope(), data, offset);
-                }
-                break;
-            }
-            case Type::Permutation: {
-                std::vector<std::vector<Op>> list = {};
-                for (const auto &part : op.entities) {
-                    list.push_back(part);
-                }
-                size_t size = list.size();
-                for (int i = 0; i < size - 1; i++) {
-                    int j = i + rand() % (size - i);
-                    if (i != j) {
-                        std::swap(list[i], list[j]);
-                    }
-                }
-                for (const auto &part : list) {
-                    for (const auto &op_local: part) {
-                        writeOp(op_local, data, offset);
-                    }
-                }
-                break;
-            }
-        }
-    }
-};
 
 static SSL_CTX *getWebSocketSslCtx() {
     static SSL_CTX *ctx = [] {
@@ -485,6 +78,23 @@ static std::string webSocketBase64(const uint8_t *data, size_t length) {
         result.push_back('=');
     }
     return result;
+}
+
+static const size_t webSocketHeaderReserve = 14;
+
+static void webSocketMaskPayload(uint8_t *payload, size_t length, const uint8_t *mask) {
+    uint32_t maskWord;
+    memcpy(&maskWord, mask, 4);
+    size_t i = 0;
+    for (; i + 4 <= length; i += 4) {
+        uint32_t chunk;
+        memcpy(&chunk, payload + i, 4);
+        chunk ^= maskWord;
+        memcpy(payload + i, &chunk, 4);
+    }
+    for (; i < length; i++) {
+        payload[i] ^= mask[i & 3];
+    }
 }
 
 static void webSocketAppendFrameHeader(std::string &out, uint8_t opcode, uint64_t length, const uint8_t *mask) {
@@ -781,6 +391,9 @@ void ConnectionSocket::closeSocket(int32_t reason, int32_t error) {
     onConnectedSent = false;
     outgoingByteStream->clean();
     webSocketFreeSsl();
+    wsInBuffer.clear();
+    wsOutQueue.clear();
+    webSocketResetFrameState();
     if (tlsBuffer != nullptr) {
         tlsBuffer->reuse();
         tlsBuffer = nullptr;
@@ -1031,20 +644,20 @@ void ConnectionSocket::onEvent(uint32_t events) {
                         closeSocket(1, -1);
                         return;
                     }
+                    adjustWriteOp();
                 } else {
                     if (webSocketDriveHandshake() < 0) {
                         closeSocket(1, -1);
                         return;
                     }
                 }
-                adjustWriteOp();
             } else if (proxyAuthState != 0) {
                 if (proxyAuthState >= 10) {
                     if (proxyAuthState == 10) {
                         lastEventTime = ConnectionsManager::getInstance(instanceNum).getCurrentTimeMonotonicMillis();
                         tlsHashMismatch = false;
                         proxyAuthState = 11;
-                        TlsHello hello = TlsHello::getDefault();
+                        TLSHello hello = TLSHello::getDefault();
                         hello.setDomain(currentSecretDomain);
                         uint32_t size = hello.writeToBuffer(tempBuffer->bytes);
                         uint32_t outLength;
@@ -1241,6 +854,11 @@ time_t ConnectionSocket::getTimeout() {
 }
 
 bool ConnectionSocket::checkTimeout(int64_t now) {
+    if (webSocket && webSocketState != WebSocketStateReady && (now - lastEventTime) > 6000) {
+        if (LOGS_ENABLED) DEBUG_D("connection(%p) WSS handshake timeout", this);
+        closeSocket(2, 0);
+        return true;
+    }
     if (timeout != 0 && (now - lastEventTime) > (int64_t) timeout * 1000) {
         if (!onConnectedSent || hasPendingRequests()) {
             closeSocket(2, 0);
@@ -1262,7 +880,7 @@ void ConnectionSocket::resetLastEventTime() {
 }
 
 bool ConnectionSocket::isDisconnected() {
-    return socketFd < 0;
+    return socketFd < 0 && waitingForHostResolve.empty();
 }
 
 void ConnectionSocket::dropConnection() {
@@ -1283,8 +901,18 @@ void ConnectionSocket::setWebSocket(bool enabled, std::string host, std::string 
     webSocketPath = std::move(path);
 }
 
-void ConnectionSocket::queueWebSocketMessage(const uint8_t *data, size_t length) {
-    wsOutQueue.emplace_back((const char *) data, length);
+void ConnectionSocket::queueWebSocketMessage(const uint8_t *data, size_t length, const uint8_t *data2, size_t length2, const uint8_t *data3, size_t length3) {
+    std::string message;
+    message.reserve(webSocketHeaderReserve + length + length2 + length3);
+    message.append(webSocketHeaderReserve, '\0');
+    message.append((const char *) data, length);
+    if (data2 != nullptr) {
+        message.append((const char *) data2, length2);
+    }
+    if (data3 != nullptr) {
+        message.append((const char *) data3, length3);
+    }
+    wsOutQueue.push_back(std::move(message));
     adjustWriteOp();
 }
 
@@ -1314,8 +942,6 @@ void ConnectionSocket::webSocketFreeSsl() {
     sslWriteBio = nullptr;
     tlsPendingWrite.clear();
     tlsPendingSent = 0;
-    wsInBuffer.clear();
-    wsOutQueue.clear();
     webSocketState = WebSocketStateNone;
 }
 
@@ -1351,6 +977,9 @@ int32_t ConnectionSocket::webSocketFlushCiphertext() {
     }
     if (tlsPendingSent >= tlsPendingWrite.size()) {
         tlsPendingWrite.clear();
+        tlsPendingSent = 0;
+    } else if (tlsPendingSent >= 64 * 1024) {
+        tlsPendingWrite.erase(0, tlsPendingSent);
         tlsPendingSent = 0;
     }
     return 0;
@@ -1426,107 +1055,178 @@ int32_t ConnectionSocket::webSocketOnNetworkData(uint8_t *data, size_t length) {
         if (ConnectionsManager::getInstance(instanceNum).delegate != nullptr) {
             ConnectionsManager::getInstance(instanceNum).delegate->onBytesReceived(n, currentNetworkType, instanceNum);
         }
-        wsInBuffer.append((const char *) plain, (size_t) n);
-    }
-    if (webSocketState == WebSocketStateHttp) {
-        size_t headerEnd = wsInBuffer.find("\r\n\r\n");
-        if (headerEnd == std::string::npos) {
-            if (wsInBuffer.size() > 16 * 1024) {
+        int32_t gen = socketGeneration;
+        if (webSocketState == WebSocketStateHttp) {
+            wsInBuffer.append((const char *) plain, (size_t) n);
+            int32_t upgrade = webSocketCheckHttpUpgrade();
+            if (upgrade < 0) {
                 return -1;
             }
-            return webSocketFlushCiphertext();
-        }
-        if (wsInBuffer.compare(0, 7, "HTTP/1.") != 0 || wsInBuffer.find(" 101") == std::string::npos) {
-            if (LOGS_ENABLED) DEBUG_E("connection(%p) WSS handshake not accepted", this);
-            return -1;
-        }
-        wsInBuffer.erase(0, headerEnd + 4);
-        webSocketBecameReady();
-    }
-    if (webSocketState == WebSocketStateReady) {
-        int32_t gen = socketGeneration;
-        if (webSocketParseFrames() < 0) {
+            if (upgrade == 0) {
+                continue;
+            }
+            if (gen != socketGeneration) {
+                return 0;
+            }
+            std::string leftover;
+            leftover.swap(wsInBuffer);
+            if (!leftover.empty() && webSocketConsumePlain((uint8_t *) &leftover[0], leftover.size()) < 0) {
+                return -1;
+            }
+        } else if (webSocketConsumePlain(plain, (size_t) n) < 0) {
             return -1;
         }
         if (gen != socketGeneration) {
             return 0;
         }
     }
-    return webSocketFlushCiphertext();
+    if (webSocketFlushCiphertext() < 0) {
+        return -1;
+    }
+    if (tlsPendingSent < tlsPendingWrite.size()) {
+        adjustWriteOp();
+    }
+    return 0;
 }
 
-int32_t ConnectionSocket::webSocketParseFrames() {
+int32_t ConnectionSocket::webSocketCheckHttpUpgrade() {
+    size_t headerEnd = wsInBuffer.find("\r\n\r\n");
+    if (headerEnd == std::string::npos) {
+        return wsInBuffer.size() > 16 * 1024 ? -1 : 0;
+    }
+    size_t statusEnd = wsInBuffer.find("\r\n");
+    if (wsInBuffer.compare(0, 7, "HTTP/1.") != 0 || statusEnd < 12 || wsInBuffer.compare(9, 3, "101") != 0) {
+        if (LOGS_ENABLED) DEBUG_E("connection(%p) WSS handshake not accepted", this);
+        return -1;
+    }
+    wsInBuffer.erase(0, headerEnd + 4);
+    webSocketBecameReady();
+    return 1;
+}
+
+void ConnectionSocket::webSocketResetFrameState() {
+    wsFrameHeaderSize = 0;
+    wsFrameOpcode = 0;
+    wsFrameMasked = false;
+    wsFramePayloadLeft = 0;
+    wsFrameMaskOffset = 0;
+    wsControlPayload.clear();
+}
+
+static size_t webSocketHeaderSizeFor(const uint8_t *header, size_t have) {
+    if (have < 2) {
+        return 2;
+    }
+    uint8_t lengthByte = header[1] & 0x7f;
+    size_t size = 2;
+    if (lengthByte == 126) {
+        size += 2;
+    } else if (lengthByte == 127) {
+        size += 8;
+    }
+    if ((header[1] & 0x80) != 0) {
+        size += 4;
+    }
+    return size;
+}
+
+int32_t ConnectionSocket::webSocketConsumePlain(uint8_t *data, size_t length) {
     size_t offset = 0;
-    size_t total = wsInBuffer.size();
-    while (true) {
-        if (total - offset < 2) {
-            break;
-        }
-        const uint8_t *frame = (const uint8_t *) &wsInBuffer[offset];
-        uint8_t opcode = frame[0] & 0x0f;
-        bool masked = (frame[1] & 0x80) != 0;
-        uint64_t payloadLen = frame[1] & 0x7f;
-        size_t headerSize = 2;
-        if (payloadLen == 126) {
-            if (total - offset < 4) {
-                break;
+    while (offset < length) {
+        if (wsFramePayloadLeft == 0) {
+            size_t need = webSocketHeaderSizeFor(wsFrameHeader, wsFrameHeaderSize);
+            while (wsFrameHeaderSize < need && offset < length) {
+                wsFrameHeader[wsFrameHeaderSize++] = data[offset++];
+                need = webSocketHeaderSizeFor(wsFrameHeader, wsFrameHeaderSize);
             }
-            payloadLen = ((uint64_t) frame[2] << 8) | frame[3];
-            headerSize = 4;
-        } else if (payloadLen == 127) {
-            if (total - offset < 10) {
-                break;
+            if (wsFrameHeaderSize < need) {
+                return 0;
             }
-            payloadLen = 0;
-            for (int32_t i = 0; i < 8; i++) {
-                payloadLen = (payloadLen << 8) | frame[2 + i];
+            uint8_t lengthByte = wsFrameHeader[1] & 0x7f;
+            size_t cursor = 2;
+            uint64_t payloadLength = lengthByte;
+            if (lengthByte == 126) {
+                payloadLength = ((uint64_t) wsFrameHeader[2] << 8) | wsFrameHeader[3];
+                cursor = 4;
+            } else if (lengthByte == 127) {
+                payloadLength = 0;
+                for (int32_t i = 0; i < 8; i++) {
+                    payloadLength = (payloadLength << 8) | wsFrameHeader[2 + i];
+                }
+                cursor = 10;
             }
-            headerSize = 10;
-        }
-        size_t maskOffset = headerSize;
-        if (masked) {
-            headerSize += 4;
-        }
-        if (payloadLen > 2 * 1024 * 1024) {
-            if (LOGS_ENABLED) DEBUG_E("connection(%p) WSS oversized frame", this);
-            return -1;
-        }
-        if (total - offset < headerSize + payloadLen) {
-            break;
-        }
-        uint8_t *payload = (uint8_t *) &wsInBuffer[offset + headerSize];
-        if (masked) {
-            const uint8_t *mask = (const uint8_t *) &wsInBuffer[offset + maskOffset];
-            for (uint64_t i = 0; i < payloadLen; i++) {
-                payload[i] ^= mask[i & 3];
+            wsFrameOpcode = wsFrameHeader[0] & 0x0f;
+            wsFrameMasked = (wsFrameHeader[1] & 0x80) != 0;
+            if (wsFrameMasked) {
+                memcpy(wsFrameMask, wsFrameHeader + cursor, 4);
             }
-        }
-        if (opcode == 0x0 || opcode == 0x2) {
-            if (payloadLen > 0) {
+            bool control = (wsFrameOpcode & 0x08) != 0;
+            if (control ? payloadLength > 125 : payloadLength > 2 * 1024 * 1024) {
+                if (LOGS_ENABLED) DEBUG_E("connection(%p) WSS oversized frame", this);
+                return -1;
+            }
+            wsFrameHeaderSize = 0;
+            wsFrameMaskOffset = 0;
+            wsFramePayloadLeft = payloadLength;
+            wsControlPayload.clear();
+            if (payloadLength == 0) {
                 int32_t gen = socketGeneration;
-                NativeByteBuffer *buffer = BuffersStorage::getInstance().getFreeBuffer((uint32_t) payloadLen);
-                buffer->writeBytes(payload, (uint32_t) payloadLen);
-                buffer->rewind();
-                onReceivedData(buffer);
-                buffer->reuse();
+                if (webSocketFinishFrame() < 0) {
+                    return -1;
+                }
                 if (gen != socketGeneration) {
                     return 0;
                 }
-            }
-        } else if (opcode == 0x8) {
-            int32_t closeCode = payloadLen >= 2 ? ((payload[0] << 8) | payload[1]) : 0;
-            std::string reason = payloadLen > 2 ? std::string((const char *) payload + 2, (size_t) (payloadLen - 2)) : "";
-            if (LOGS_ENABLED) DEBUG_D("connection(%p) WSS close code %d reason '%s'", this, closeCode, reason.c_str());
-            return -1;
-        } else if (opcode == 0x9) {
-            if (webSocketWriteFrame(0xA, payload, (size_t) payloadLen) < 0) {
-                return -1;
+                continue;
             }
         }
-        offset += headerSize + (size_t) payloadLen;
+        size_t available = length - offset;
+        size_t chunk = wsFramePayloadLeft < available ? (size_t) wsFramePayloadLeft : available;
+        uint8_t *payload = data + offset;
+        if (wsFrameMasked) {
+            for (size_t i = 0; i < chunk; i++) {
+                payload[i] ^= wsFrameMask[(wsFrameMaskOffset + i) & 3];
+            }
+            wsFrameMaskOffset += chunk;
+        }
+        offset += chunk;
+        wsFramePayloadLeft -= chunk;
+        if ((wsFrameOpcode & 0x08) != 0) {
+            wsControlPayload.append((const char *) payload, chunk);
+        } else if (wsFrameOpcode == 0x0 || wsFrameOpcode == 0x2) {
+            int32_t gen = socketGeneration;
+            NativeByteBuffer *buffer = BuffersStorage::getInstance().getFreeBuffer((uint32_t) chunk);
+            buffer->writeBytes(payload, (uint32_t) chunk);
+            buffer->rewind();
+            onReceivedData(buffer);
+            buffer->reuse();
+            if (gen != socketGeneration) {
+                return 0;
+            }
+        }
+        if (wsFramePayloadLeft == 0) {
+            int32_t gen = socketGeneration;
+            if (webSocketFinishFrame() < 0) {
+                return -1;
+            }
+            if (gen != socketGeneration) {
+                return 0;
+            }
+        }
     }
-    if (offset > 0) {
-        wsInBuffer.erase(0, offset);
+    return 0;
+}
+
+int32_t ConnectionSocket::webSocketFinishFrame() {
+    if (wsFrameOpcode == 0x8) {
+        size_t size = wsControlPayload.size();
+        int32_t closeCode = size >= 2 ? (((uint8_t) wsControlPayload[0] << 8) | (uint8_t) wsControlPayload[1]) : 0;
+        std::string reason = size > 2 ? wsControlPayload.substr(2) : "";
+        if (LOGS_ENABLED) DEBUG_D("connection(%p) WSS close code %d reason '%s'", this, closeCode, reason.c_str());
+        return -1;
+    }
+    if (wsFrameOpcode == 0x9) {
+        return webSocketWriteFrame(0xA, (const uint8_t *) wsControlPayload.data(), wsControlPayload.size());
     }
     return 0;
 }
@@ -1538,11 +1238,29 @@ int32_t ConnectionSocket::webSocketWriteFrame(uint8_t opcode, const uint8_t *pay
     frame.reserve(length + 14);
     webSocketAppendFrameHeader(frame, opcode, length, mask);
     size_t headerSize = frame.size();
-    frame.resize(headerSize + length);
-    for (size_t i = 0; i < length; i++) {
-        frame[headerSize + i] = (char) (payload[i] ^ mask[i & 3]);
-    }
+    frame.append((const char *) payload, length);
+    webSocketMaskPayload((uint8_t *) &frame[headerSize], length, mask);
     int32_t w = SSL_write(ssl, frame.data(), (int32_t) frame.size());
+    if (w <= 0) {
+        if (LOGS_ENABLED) DEBUG_E("connection(%p) WSS SSL_write frame failed", this);
+        return -1;
+    }
+    return 0;
+}
+
+int32_t ConnectionSocket::webSocketWriteQueuedFrame(std::string &message) {
+    size_t length = message.size() - webSocketHeaderReserve;
+    uint8_t mask[4];
+    RAND_bytes(mask, sizeof(mask));
+    std::string header;
+    header.reserve(webSocketHeaderReserve);
+    webSocketAppendFrameHeader(header, 0x2, length, mask);
+    size_t offset = webSocketHeaderReserve - header.size();
+    memcpy(&message[offset], header.data(), header.size());
+    if (length > 0) {
+        webSocketMaskPayload((uint8_t *) &message[webSocketHeaderReserve], length, mask);
+    }
+    int32_t w = SSL_write(ssl, message.data() + offset, (int32_t) (header.size() + length));
     if (w <= 0) {
         if (LOGS_ENABLED) DEBUG_E("connection(%p) WSS SSL_write frame failed", this);
         return -1;
@@ -1554,7 +1272,7 @@ int32_t ConnectionSocket::webSocketSendOutgoing() {
     while (!wsOutQueue.empty()) {
         std::string message = std::move(wsOutQueue.front());
         wsOutQueue.erase(wsOutQueue.begin());
-        if (webSocketWriteFrame(0x2, (const uint8_t *) message.data(), message.size()) < 0) {
+        if (webSocketWriteQueuedFrame(message) < 0) {
             return -1;
         }
         if (webSocketFlushCiphertext() < 0) {
@@ -1595,6 +1313,9 @@ void ConnectionSocket::onHostNameResolved(std::string host, std::string ip, bool
                 return;
             }
             if (LOGS_ENABLED) DEBUG_D("connection(%p) resolved host %s address %s via delegate", this, host.c_str(), ip.c_str());
+            if (webSocket) {
+                lastEventTime = ConnectionsManager::getInstance(instanceNum).getCurrentTimeMonotonicMillis();
+            }
             openConnectionInternal(resolvedIpv6);
         }
     });

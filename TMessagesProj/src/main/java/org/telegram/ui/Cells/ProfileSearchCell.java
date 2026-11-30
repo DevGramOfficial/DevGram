@@ -8,6 +8,7 @@
 
 package org.telegram.ui.Cells;
 
+import org.telegram.messenger.FileLog;
 import static org.telegram.messenger.AndroidUtilities.dp;
 import static org.telegram.messenger.LocaleController.getString;
 
@@ -52,6 +53,7 @@ import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.tgnet.tl.TL_account;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.AnimatedFloat;
 import org.telegram.ui.Components.AvatarDrawable;
@@ -72,6 +74,7 @@ import org.telegram.ui.Stories.StoriesUtilities;
 import org.telegram.ui.community.CommunityUtils;
 
 import java.util.Locale;
+import java.util.HashSet;
 
 public class ProfileSearchCell extends BaseCell implements NotificationCenter.NotificationCenterDelegate, Theme.Colorable {
 
@@ -103,6 +106,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
     private int nameLeft;
     private int nameTop;
     private StaticLayout nameLayout;
+    private final org.telegram.ui.Components.DevGramClanTagDecoration devgramClan=new org.telegram.ui.Components.DevGramClanTagDecoration(this,()->{if(getMeasuredWidth()>0){buildLayout();invalidate();}});
     private boolean drawNameLock;
     private int nameLockLeft;
     private int nameLockTop;
@@ -176,7 +180,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         statusDrawable = new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(this, dp(20));
         statusDrawable.setCallback(this);
 
-        devgramBadgeEmoji = new AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable(this, dp(18));
+        devgramBadgeEmoji = new org.telegram.ui.Components.DevGramBadgeEmojiDrawable(this, dp(18), AnimatedEmojiDrawable.CACHE_TYPE_KEYBOARD, () -> Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourcesProvider)); // DevGram: значок крутится постоянно
         devgramBadgeEmoji.setCallback(this);
     }
 
@@ -340,6 +344,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
 
     @Override
     protected void onDetachedFromWindow() {
+        devgramClan.detach();
         super.onDetachedFromWindow();
         avatarImage.onDetachedFromWindow();
         NotificationCenter.getGlobalInstance().removeObserver(this, NotificationCenter.emojiLoaded);
@@ -355,11 +360,12 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
 
     @Override
     protected void onAttachedToWindow() {
+        devgramClan.attach();
         super.onAttachedToWindow();
         avatarImage.onAttachedToWindow();
-        NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.emojiLoaded);
+        NotificationCenter.getGlobalInstance().addWeakObserver(this, NotificationCenter.emojiLoaded);
         if (showPremiumBlocked) {
-            NotificationCenter.getGlobalInstance().addObserver(this, NotificationCenter.userIsPremiumBlockedUpadted);
+            NotificationCenter.getGlobalInstance().addWeakObserver(this, NotificationCenter.userIsPremiumBlockedUpadted);
         }
         statusDrawable.attach();
         botVerificationDrawable.attach();
@@ -389,6 +395,12 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         }
     }
 
+    private boolean swiftgramRow() {
+        return org.telegram.messenger.DevGramSwiftgramDesign.section(callCellStyle ? "calls" : "contacts");
+    }
+
+    private int swiftgramTextInset() { return callCellStyle ? 86 : 65; }
+
     private boolean callCellStyle;
 
     public void setCallCellStyle() {
@@ -402,7 +414,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         if (checkBox != null) {
             checkBox.measure(MeasureSpec.makeMeasureSpec(dp(24), MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(dp(24), MeasureSpec.EXACTLY));
         }
-        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), callCellStyle ? dp(56) : (dp(60) + (useSeparator ? 1 : 0)));
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), callCellStyle ? dp(56) : (dp(swiftgramRow() ? 52 : 60) + (useSeparator ? 1 : 0)));
     }
 
     @Override
@@ -433,7 +445,15 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         sublabelOffsetY = y;
     }
 
+    private float devgramClanTagLeft(){
+        boolean rtl=LocaleController.isRTL;
+        float edge=nameLeft+(rtl?nameLayout.getLineLeft(0):nameLayout.getLineRight(0));
+        if(!statusDrawable.isEmpty())edge=rtl?Math.min(edge,statusDrawable.getBounds().left):Math.max(edge,statusDrawable.getBounds().right);
+        return rtl?edge-devgramClan.width():edge+dp(3);
+    }
+
     public void buildLayout() {
+        devgramClan.bind(currentAccount,org.telegram.messenger.DevGramClanDirectory.peer(user!=null?user:chat));
         CharSequence nameString = null;
         TextPaint currentNamePaint;
 
@@ -445,10 +465,10 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
             drawNameLock = true;
             dialog_id = DialogObject.makeEncryptedDialogId(encryptedChat.id);
             if (!LocaleController.isRTL) {
-                nameLockLeft = dp(AndroidUtilities.leftBaseline);
-                nameLeft = dp(AndroidUtilities.leftBaseline + 4) + Theme.dialogs_lockDrawable.getIntrinsicWidth();
+                nameLockLeft = dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline);
+                nameLeft = dp((swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline) + 4) + Theme.dialogs_lockDrawable.getIntrinsicWidth();
             } else {
-                nameLockLeft = getMeasuredWidth() - dp(AndroidUtilities.leftBaseline + 2) - Theme.dialogs_lockDrawable.getIntrinsicWidth();
+                nameLockLeft = getMeasuredWidth() - dp((swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline) + 2) - Theme.dialogs_lockDrawable.getIntrinsicWidth();
                 nameLeft = dp(11);
             }
             nameLockTop = dp(22.0f);
@@ -463,7 +483,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
                 }
             }
             if (!LocaleController.isRTL) {
-                nameLeft = dp(AndroidUtilities.leftBaseline);
+                nameLeft = dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline);
             } else {
                 nameLeft = dp(11);
             }
@@ -471,7 +491,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         } else if (user != null) {
             dialog_id = user.id;
             if (!LocaleController.isRTL) {
-                nameLeft = dp(AndroidUtilities.leftBaseline);
+                nameLeft = dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline);
             } else {
                 nameLeft = dp(11);
             }
@@ -482,7 +502,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         } else if (contact != null) {
             dialog_id = 0;
             if (!LocaleController.isRTL) {
-                nameLeft = dp(AndroidUtilities.leftBaseline);
+                nameLeft = dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline);
             } else {
                 nameLeft = dp(11);
             }
@@ -499,7 +519,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
             }
         }
         if (!LocaleController.isRTL) {
-            statusLeft = dp(AndroidUtilities.leftBaseline);
+            statusLeft = dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline);
         } else {
             statusLeft = dp(11);
         }
@@ -551,12 +571,13 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
                 nameString = getString(R.string.HiddenName);
             }
         }
-        if (customPaints) {
+        if (customPaints || swiftgramRow()) {
             if (namePaint == null) {
                 namePaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
                 namePaint.setTypeface(AndroidUtilities.bold());
             }
-            namePaint.setTextSize(dp(callCellStyle ? 15 : 16));
+            namePaint.setTextSize(dp(swiftgramRow() ? 17 : callCellStyle ? 15 : 16));
+            namePaint.setTypeface(swiftgramRow() ? (callCellStyle ? AndroidUtilities.getTypeface("fonts/rmedium.ttf") : android.graphics.Typeface.DEFAULT) : AndroidUtilities.bold());
             if (encryptedChat != null) {
                 namePaint.setColor(Theme.getColor(Theme.key_chats_secretName, resourcesProvider));
             } else {
@@ -573,7 +594,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         if (!LocaleController.isRTL) {
             statusWidth = nameWidth = getMeasuredWidth() - nameLeft - dp(14);
         } else {
-            statusWidth = nameWidth = getMeasuredWidth() - nameLeft - dp(AndroidUtilities.leftBaseline);
+            statusWidth = nameWidth = getMeasuredWidth() - nameLeft - dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline);
         }
         if (drawNameLock) {
             nameWidth -= dp(6) + Theme.dialogs_lockDrawable.getIntrinsicWidth();
@@ -663,6 +684,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
             }
         }
 
+        int clanWidth=devgramClan.width();nameWidth-=clanWidth;if(LocaleController.isRTL)nameLeft+=clanWidth;
         if (nameWidth < 0) {
             nameWidth = 0;
         }
@@ -705,7 +727,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
             }
             if (savedMessages || UserObject.isReplyUser(user)) {
                 statusString = null;
-                nameTop = dp(20);
+                nameTop = dp(swiftgramRow() ? 15 : 20);
             }
         } else {
             if (ChatObject.isCommunity(chat)) {
@@ -737,11 +759,11 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
             }
             nameTop = dp(19);
         }
-        if (customPaints) {
+        if (customPaints || swiftgramRow()) {
             if (statusPaint == null) {
                 statusPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
             }
-            statusPaint.setTextSize(dp(callCellStyle ? 13f : 15));
+            statusPaint.setTextSize(dp(swiftgramRow() ? (callCellStyle ? 14 : 13) : callCellStyle ? 13f : 15));
             if (currentStatusPaint == Theme.dialogs_offlinePaint) {
                 statusPaint.setColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText3, resourcesProvider));
             } else if (currentStatusPaint == Theme.dialogs_onlinePaint) {
@@ -753,10 +775,10 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         if (!TextUtils.isEmpty(statusString)) {
             CharSequence statusStringFinal = TextUtils.ellipsize(statusString, currentStatusPaint, statusWidth - dp(12), TextUtils.TruncateAt.END);
             statusLayout = new StaticLayout(statusStringFinal, currentStatusPaint, statusWidth, Layout.Alignment.ALIGN_NORMAL, 1.0f, 0.0f, false);
-            nameTop = dp(9);
+            nameTop = dp(swiftgramRow() ? 7 : 9);
             nameLockTop -= dp(10);
         } else {
-            nameTop = dp(20);
+            nameTop = dp(swiftgramRow() ? 15 : 20);
             statusLayout = null;
         }
 
@@ -766,7 +788,13 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
         } else {
             avatarLeft = dp(callCellStyle ? 14 : rectangularAvatar ? 15 : 11) + getPaddingLeft();
         }
-        avatarStoryParams.originalAvatarRect.set(avatarLeft, dp(callCellStyle ? 6 : 7), avatarLeft + dp(callCellStyle ? 44 : rectangularAvatar ? 42 : 46), dp(callCellStyle ? 6 : 7) + dp(callCellStyle ? 44 : 46));
+        if (swiftgramRow()) {
+            avatarLeft = LocaleController.isRTL ? getMeasuredWidth() - dp((callCellStyle ? 34 : 15) + 40) - getPaddingRight() : dp(callCellStyle ? 34 : 15) + getPaddingLeft();
+            final float avatarTop = (getMeasuredHeight() - dp(40)) / 2f;
+            avatarStoryParams.originalAvatarRect.set(avatarLeft, avatarTop, avatarLeft + dp(40), avatarTop + dp(40));
+        } else {
+            avatarStoryParams.originalAvatarRect.set(avatarLeft, dp(callCellStyle ? 6 : 7), avatarLeft + dp(callCellStyle ? 44 : rectangularAvatar ? 42 : 46), dp(callCellStyle ? 6 : 7) + dp(callCellStyle ? 44 : 46));
+        }
 
         double widthpx;
         float left;
@@ -899,7 +927,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
             avatarImage.setImage(null, null, avatarDrawable, null, null, 0);
         }
 
-        avatarImage.setRoundRadius(ChatObject.isCommunity(chat) ? DrawableUtils.getCommunityCardDrawableRadius(dp(46)) : chat != null && chat.monoforum ? 0 : rectangularAvatar ? dp(10) : chat != null && chat.forum ? dp(16) : dp(23));
+        avatarImage.setRoundRadius(ChatObject.isCommunity(chat) ? DrawableUtils.getCommunityCardDrawableRadius(dp(46)) : chat != null && chat.monoforum ? 0 : rectangularAvatar ? dp(10) : chat != null && chat.forum ? dp(16) : dp(swiftgramRow() ? 20 : 23));
         if (mask != 0) {
             boolean continueUpdate = false;
             if ((mask & MessagesController.UPDATE_MASK_AVATAR) != 0 && user != null || (mask & MessagesController.UPDATE_MASK_CHAT_AVATAR) != 0 && chat != null) {
@@ -972,6 +1000,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
 
     @Override
     protected void onDraw(Canvas canvas) {
+        devgramClan.clearHit();
         if (user == null && chat == null && encryptedChat == null && contact == null) {
             return;
         }
@@ -985,9 +1014,9 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
                 dividerPaint = Theme.dividerPaint;
             }
             if (LocaleController.isRTL) {
-                canvas.drawLine(0, getMeasuredHeight() - 1, getMeasuredWidth() - dp(AndroidUtilities.leftBaseline), getMeasuredHeight() - 1, dividerPaint);
+                canvas.drawLine(0, getMeasuredHeight() - 1, getMeasuredWidth() - dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline), getMeasuredHeight() - 1, dividerPaint);
             } else {
-                canvas.drawLine(dp(AndroidUtilities.leftBaseline), getMeasuredHeight() - 1, getMeasuredWidth(), getMeasuredHeight() - 1, dividerPaint);
+                canvas.drawLine(dp(swiftgramRow() ? swiftgramTextInset() : AndroidUtilities.leftBaseline), getMeasuredHeight() - 1, getMeasuredWidth(), getMeasuredHeight() - 1, dividerPaint);
             }
         }
 
@@ -1021,6 +1050,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
                 int size = dp(18);
                 int by = (int) (nameTop + (nameLayout.getHeight() - size) / 2f);
                 devgramBadgeEmoji.setBounds(devgramBadgeLeft, by, devgramBadgeLeft + size, by + size);
+                devgramBadgeEmoji.setColor(Theme.getColor(Theme.key_chats_verifiedBackground, resourcesProvider)); // адаптивные эмодзи — как статус
                 devgramBadgeEmoji.draw(canvas);
             }
 
@@ -1036,6 +1066,8 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
             }
             setDrawableBounds(statusDrawable, x, nameTop + (nameLayout.getHeight() - statusDrawable.getIntrinsicHeight()) / 2f);
             statusDrawable.draw(canvas);
+            float clanX=devgramClanTagLeft();
+            devgramClan.draw(canvas,clanX,nameTop+nameLayout.getHeight()/2f,nameLayout.getPaint().getColor(),1f,getWidth()-dp(14));
         }
 
         if (ad != null && adText != null && adBackgroundPaint != null) {
@@ -1065,7 +1097,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
 
         if (statusLayout != null) {
             canvas.save();
-            canvas.translate(statusLeft + sublabelOffsetX, dp(callCellStyle ? 35 : 33) + sublabelOffsetY);
+            canvas.translate(statusLeft + sublabelOffsetX, dp(swiftgramRow() ? (callCellStyle ? 30 : 27) : callCellStyle ? 35 : 33) + sublabelOffsetY);
             statusLayout.draw(canvas);
             canvas.restore();
         }
@@ -1211,6 +1243,7 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        if(devgramClan.touch(event))return true;
         if (openBot && onOpenButtonClick != null && user != null) {
             final boolean hit = openButtonRect.contains(event.getX(), event.getY());
             if (event.getAction() == MotionEvent.ACTION_DOWN || event.getAction() == MotionEvent.ACTION_MOVE) {
@@ -1255,8 +1288,28 @@ public class ProfileSearchCell extends BaseCell implements NotificationCenter.No
 
     @Override
     public void updateColors() {
+        if (colorsGeneration != ThemeBind.generation()) {
+            colorsGeneration = ThemeBind.generation();
+            try {
+                update(0);
+            } catch (Exception e) {
+                FileLog.e(e);
+            }
+            return;
+        }
         if (nameLayout != null && getMeasuredWidth() > 0) {
             buildLayout();
         }
+    }
+
+    private int colorsGeneration = ThemeBind.generation();
+    @Override
+    public void addColorKeys(HashSet<Integer> colors) {
+        colors.add(Theme.key_chats_verifiedBackground);
+        colors.add(Theme.key_windowBackgroundWhiteGrayText);
+        colors.add(Theme.key_chats_secretName);
+        colors.add(Theme.key_chats_name);
+        colors.add(Theme.key_windowBackgroundWhiteGrayText3);
+        colors.add(Theme.key_windowBackgroundWhiteBlueText3);
     }
 }

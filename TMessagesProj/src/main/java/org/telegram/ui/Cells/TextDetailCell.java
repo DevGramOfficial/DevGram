@@ -29,6 +29,7 @@ import android.widget.TextView;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.LocaleController;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.ActionBar.ThemeBind;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.LinkSpanDrawable;
 import org.telegram.ui.Components.RecyclerListView;
@@ -37,7 +38,7 @@ import org.telegram.ui.Components.UniversalAdapter;
 import org.telegram.ui.Components.UniversalRecyclerView;
 import org.telegram.ui.Components.spoilers.SpoilersTextView;
 
-public class TextDetailCell extends FrameLayout {
+public class TextDetailCell extends FrameLayout implements Theme.Colorable {
 
     public final SpoilersTextView textView;
     public final LinkSpanDrawable.LinksTextView valueTextView;
@@ -216,13 +217,14 @@ public class TextDetailCell extends FrameLayout {
     public void setImage(Drawable drawable, CharSequence imageContentDescription) {
         ((MarginLayoutParams) valueTextView.getLayoutParams()).rightMargin = !LocaleController.isRTL && drawable != null ? dp(28 + 12 + 12 + 6) : dp(23);
         imageView.setImageDrawable(drawable);
+        if(resourcesProvider instanceof org.telegram.ui.Components.DevGramProfilePalette.RowProvider){Integer icon=org.telegram.ui.Components.DevGramProfilePalette.rowColor(resourcesProvider,"icon");if(icon==null)imageView.clearColorFilter();else imageView.setColorFilter(icon);}
         imageView.setFocusable(drawable != null);
         imageView.setContentDescription(imageContentDescription);
         if (drawable == null) {
             imageView.setBackground(null);
             imageView.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         } else {
-            imageView.setBackground(Theme.createSimpleSelectorCircleDrawable(dp(48), Color.TRANSPARENT, Theme.getColor(Theme.key_listSelector, resourcesProvider)));
+            ThemeBind.selectorBackground(imageView, Theme.createSimpleSelectorCircleDrawable(dp(48), Color.TRANSPARENT, Theme.getColor(Theme.key_listSelector, resourcesProvider)), null, ThemeBind.of(Theme.key_listSelector), resourcesProvider);
             imageView.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         }
         int margin = dp(23) + (drawable == null ? 0 : dp(48));
@@ -291,6 +293,7 @@ public class TextDetailCell extends FrameLayout {
         }
     }
 
+    @Override
     public void updateColors() {
         textView.setLinkTextColor(processColor(Theme.getColor(Theme.key_chat_messageLinkIn, resourcesProvider)));
         textView.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourcesProvider));

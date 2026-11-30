@@ -16,7 +16,7 @@
     <string name="ForkSectionBots">봇 및 브라우저</string>
     <string name="ForkSectionSystem">시스템 및 업데이트</string>
     <string name="WebSocketTransport">WebSocket으로 연결</string>
-    <string name="WebSocketTransportInfo">DevGram 트래픽을 암호화된 WebSocket(WSS) 연결을 통해 전달합니다. 일반 연결이 제한되거나 차단될 때 도움이 될 수 있습니다. 도메인을 비워 두면 자동으로 업데이트되는 공용 릴레이를 사용하고, 안정적인 연결을 위해 직접 도메인을 입력할 수도 있습니다. 연결이 작동하지 않으면 끄세요.</string>
+    <string name="WebSocketTransportInfo">Telegram 트래픽을 암호화된 WebSocket(WSS) 연결을 통해 전달합니다. 일반 연결이 제한되거나 차단될 때 도움이 될 수 있습니다. 도메인을 비워 두면 자동으로 업데이트되는 공용 릴레이를 사용하고, 안정적인 연결을 위해 직접 도메인을 입력할 수도 있습니다. 공용 릴레이는 제3자가 운영하며 사용자의 IP 주소와 연결 메타데이터를 볼 수 있지만 메시지 내용은 볼 수 없습니다. 연결이 작동하지 않으면 끄세요.</string>
     <string name="WebSocketDomain">WebSocket 도메인</string>
     <string name="WebSocketDomainAuto">자동</string>
     <string name="ForkSectionBackup">백업</string>
@@ -32,6 +32,9 @@
     <string name="OfflineTranscriptionInfo">변환은 별도의 엔진 앱을 통해 기기에서 실행됩니다. 예를 들어 F-Droid의 **Scrib**이 있습니다.</string>
     <string name="OfflineTranscriptionMissing">앱이 설치되지 않음</string>
     <string name="OfflineTranscriptionNoModel">아직 모델을 내려받지 않았습니다. %1$s을(를) 열어 언어 모델을 내려받으세요.</string>
+    <string name="VideoSubtitles">자막</string>
+    <string name="VideoSubtitlesGenerating">자막 생성 중…</string>
+    <string name="VideoSubtitlesUnavailable">자막을 생성하려면 동영상을 다운로드하세요</string>
     <string name="DropScreenshotCaptionInfo">다른 앱에서 스크린샷을 공유할 때 캡션을 제거합니다.</string>
     <string name="HideInAppHintsInfo">채팅 목록의 프로모션 배너와 채팅의 생일 알림을 숨깁니다.</string>
     <string name="HideBottomButtonInfo">하단 막대 버튼(음소거, 참여)을 비우고 탭을 무시합니다.</string>
@@ -108,6 +111,10 @@
     <string name="RearVideoMessages">비디오 메시지의 후면 카메라</string>
     <string name="ReplaceForward">원본 전달 대체</string>
     <string name="HideSensitiveData">민감한 데이터 숨기기</string>
+    <string name="HideSensitivePhone">전화번호 숨기기</string>
+    <string name="HideSensitiveUsername">사용자 이름 숨기기</string>
+    <string name="HideSensitiveBio">소개 숨기기</string>
+    <string name="HideSensitiveId">계정 ID 숨기기</string>
     <string name="SystemCamera">사진을 위한 시스템 카메라 사용</string>
     <string name="SystemCameraInfo">첨부 파일 대화에서만</string>
     <string name="MentionByName">이름으로 사용자 언급</string>

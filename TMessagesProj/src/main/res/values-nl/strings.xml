@@ -16,7 +16,7 @@
     <string name="ForkSectionBots">Bots en browser</string>
     <string name="ForkSectionSystem">Systeem en updates</string>
     <string name="WebSocketTransport">Verbinden via WebSocket</string>
-    <string name="WebSocketTransportInfo">Tunnelt DevGram-verkeer via een versleutelde WebSocket-verbinding (WSS). Kan helpen wanneer de normale verbinding wordt vertraagd of geblokkeerd. Laat het domeinveld leeg om automatisch bijgewerkte openbare relays te gebruiken, of voer je eigen domein in voor meer betrouwbaarheid. Schakel uit als de verbinding niet meer werkt.</string>
+    <string name="WebSocketTransportInfo">Tunnelt Telegram-verkeer via een versleutelde WebSocket-verbinding (WSS). Kan helpen wanneer de normale verbinding wordt vertraagd of geblokkeerd. Laat het domeinveld leeg om automatisch bijgewerkte openbare relays te gebruiken, of voer je eigen domein in voor meer betrouwbaarheid. Openbare relays worden beheerd door derden en kunnen je IP-adres en verbindingsmetadata zien, maar niet de inhoud van je berichten. Schakel uit als de verbinding niet meer werkt.</string>
     <string name="WebSocketDomain">WebSocket-domein</string>
     <string name="WebSocketDomainAuto">Automatisch</string>
     <string name="ForkSectionBackup">Back-up</string>
@@ -32,6 +32,9 @@
     <string name="OfflineTranscriptionInfo">Transcriptie draait op je apparaat via een aparte engine-app, zoals **Scrib** in F-Droid.</string>
     <string name="OfflineTranscriptionMissing">App niet geïnstalleerd</string>
     <string name="OfflineTranscriptionNoModel">Nog geen model gedownload. Open %1$s om een taalmodel te downloaden.</string>
+    <string name="VideoSubtitles">Ondertitels</string>
+    <string name="VideoSubtitlesGenerating">Ondertitels genereren…</string>
+    <string name="VideoSubtitlesUnavailable">Download de video om ondertitels te genereren</string>
     <string name="DropScreenshotCaptionInfo">Bijschrift verwijderen wanneer een schermafbeelding vanuit een andere app wordt gedeeld.</string>
     <string name="HideInAppHintsInfo">Promobanners in de chatlijst en de verjaardagshint in chats verbergen.</string>
     <string name="HideBottomButtonInfo">De knop in de onderste balk (Dempen, Deelnemen) leegmaken en tikken negeren.</string>
@@ -87,7 +90,7 @@
     <string name="formatterDay12HSec">h:mm:ss a</string>
     <string name="CopyWithoutProtocol">Kopiëren zonder protocol</string>
     <!--fork settings view-->
-    <string name="ForkSettingsTitle">Instellingen van de Fork-client</string>
+    <string name="ForkSettingsTitle">Instellingen van de DevGram-client</string>
     <string name="ForkCheckUpdate">Controleer op updates</string>
     <string name="SquareAvatars">Vierkante avatars</string>
     <string name="AvatarShape">Avatarvorm</string>
@@ -108,6 +111,10 @@
     <string name="RearVideoMessages">Achtercamera in video-berichten</string>
     <string name="ReplaceForward">Originele doorstuur vervangen</string>
     <string name="HideSensitiveData">Gevoelige gegevens verbergen</string>
+    <string name="HideSensitivePhone">Telefoonnummer verbergen</string>
+    <string name="HideSensitiveUsername">Gebruikersnaam verbergen</string>
+    <string name="HideSensitiveBio">Bio verbergen</string>
+    <string name="HideSensitiveId">Account-ID verbergen</string>
     <string name="SystemCamera">Systeemcamera gebruiken voor foto</string>
     <string name="SystemCameraInfo">Alleen in het bijlagen dialoog</string>
     <string name="MentionByName">Gebruiker bij naam noemen</string>

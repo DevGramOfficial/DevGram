@@ -15,7 +15,11 @@ import android.graphics.RectF;
 import android.graphics.drawable.ShapeDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.TextPaint;
+import android.text.style.ReplacementSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -29,6 +33,8 @@ import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.graphics.ColorUtils;
+import androidx.core.graphics.Insets;
 import androidx.core.math.MathUtils;
 import androidx.core.view.WindowInsetsCompat;
 
@@ -36,6 +42,7 @@ import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
 import org.telegram.messenger.BuildConfig;
 import org.telegram.messenger.ContactsController;
+import org.telegram.messenger.DialogObject;
 import org.telegram.messenger.Emoji;
 import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.FileLog;
@@ -55,6 +62,7 @@ import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.ActionBarMenuSubItem;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
+import org.telegram.ui.ActionBar.EdgeToEdgeSupportMode;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.ActionBar.ThemeDescription;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
@@ -75,17 +83,31 @@ import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
 import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
 import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceColor;
 import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceRenderNode;
+import org.telegram.utils.glass.source.GlassSource;
 import org.telegram.ui.Components.chat.ViewPositionWatcher;
 import org.telegram.ui.Components.glass.GlassTabView;
 import org.telegram.ui.Stories.recorder.HintView2;
+import org.telegram.ui.Wallet.WalletActivity;
 
 import java.util.ArrayList;
 import me.vkryl.android.animator.BoolAnimator;
 import me.vkryl.android.animator.FactorAnimator;
 
 public class MainTabsActivity extends ViewPagerActivity implements NotificationCenter.NotificationCenterDelegate, FactorAnimator.Target {
+    private org.telegram.ui.Components.DevGramSwiftgramTabBar swiftgramTabs;
+    private org.telegram.ui.Components.DevGramClassicDrawer classicDrawer;
+
+    public void openClassicDrawer() {
+        if (classicDrawer != null) classicDrawer.open();
+    }
+    public void classicDrawerVisibilityChanged() { checkSystemBarColors(); }
+    @Override public boolean isLightStatusBar() {
+        return classicDrawer != null && classicDrawer.getVisibility() == View.VISIBLE ? classicDrawer.isLightStatusBar() : super.isLightStatusBar();
+    }
 
     public static final int TABS_COUNT = 4;
+    // DevGram: стоковая (не-iOS) нумерация позиций — используется только внутри
+    // posChats()/posContacts() ниже, больше нигде напрямую не читать.
     private static final int POSITION_CHATS = 0;
     private static final int POSITION_CONTACTS = 1;
 
@@ -95,16 +117,30 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     private static final int INDEX_CALLS = 3;
     private static final int INDEX_PROFILE = 4;
 
+    // DevGram: нумерация позиций ViewPager должна совпадать с видимым порядком вкладок —
+    // иначе свайп между экранами не соответствует порядку кнопок снизу (был баг: свайп
+    // прыгал между Звонками и Настройками, минуя Чаты). В iOS-режиме видимый порядок —
+    // Профиль/Звонки/Чаты/Настройки (см. visualOrder в createView()), и там же профиль
+    // и Звонки всегда включены (нет скрытия), поэтому позиции в iOS-режиме фиксированные.
+    private int posChats() {
+        return org.telegram.ui.Components.DevGramMaterial3.iosNavigation() ? 2 : POSITION_CHATS;
+    }
+    private int posContacts() {
+        return org.telegram.ui.Components.DevGramMaterial3.iosNavigation() ? 0 : POSITION_CONTACTS;
+    }
     // DevGram: динамические позиции — когда таб «Контакты» скрыт, страниц 3 вместо 4
+    // (не относится к iOS-режиму, там Контакты нельзя скрыть)
     private int posCallsOrSettings() {
+        if (org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) return 1;
         return getUserConfig().showContactsTab ? 2 : 1;
     }
     private int posProfile() {
+        if (org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) return 3;
         return getUserConfig().showContactsTab ? 3 : 2;
     }
     private int indexToPosition(int index) {
-        if (index == INDEX_CHATS) return POSITION_CHATS;
-        if (index == INDEX_CONTACTS) return POSITION_CONTACTS;
+        if (index == INDEX_CHATS) return posChats();
+        if (index == INDEX_CONTACTS) return posContacts();
         if (index == INDEX_SETTINGS || index == INDEX_CALLS) return posCallsOrSettings();
         return posProfile();
     }
@@ -135,8 +171,10 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
                     for (int a = 0, N = fragmentsArr.size(); a < N; a++) {
                         final FragmentState state = fragmentsArr.valueAt(a);
-                        final BaseFragment fragment = state.fragment;
-                        if (fragment.fragmentView == null) {
+                        final BaseFragment fragment = state == null ? null : state.fragment;
+                        // DevGram: fragment/state может быть null во время пересоздания вкладок —
+                        // при отрисовке блюра (blur3) это ловило NPE на fragment.fragmentView.
+                        if (fragment == null || fragment.fragmentView == null) {
                             continue;
                         }
                         if (!ViewPositionWatcher.computeRectInParent(fragment.fragmentView, contentView, fragmentPosition)) {
@@ -148,7 +186,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
                         if (fragment instanceof TabFragmentDelegate) {
                             TabFragmentDelegate delegate = (TabFragmentDelegate) fragment;
-                            BlurredBackgroundSourceRenderNode source = delegate.getGlassSource();
+                            GlassSource source = delegate.getGlassSource();
                             if (source != null) {
                                 hash.addF(fragmentPosition.left);
                                 hash.addF(fragmentPosition.top);
@@ -167,8 +205,10 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
                     for (int a = 0, N = fragmentsArr.size(); a < N; a++) {
                         final FragmentState state = fragmentsArr.valueAt(a);
-                        final BaseFragment fragment = state.fragment;
-                        if (fragment.fragmentView == null) {
+                        final BaseFragment fragment = state == null ? null : state.fragment;
+                        // DevGram: fragment/state может быть null во время пересоздания вкладок —
+                        // при отрисовке блюра (blur3) это ловило NPE на fragment.fragmentView.
+                        if (fragment == null || fragment.fragmentView == null) {
                             continue;
                         }
                         if (!ViewPositionWatcher.computeRectInParent(fragment.fragmentView, contentView, fragmentPosition)) {
@@ -180,7 +220,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
                         if (fragment instanceof TabFragmentDelegate) {
                             TabFragmentDelegate delegate = (TabFragmentDelegate) fragment;
-                            BlurredBackgroundSourceRenderNode source = delegate.getGlassSource();
+                            GlassSource source = delegate.getGlassSource();
                             if (source != null) {
                                 canvas.save();
                                 canvas.translate(fragmentPosition.left, fragmentPosition.top);
@@ -211,6 +251,12 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     @Override
     protected FrameLayout createContentView(Context context) {
         return new FrameLayout(context) {
+            @Override public boolean onInterceptTouchEvent(MotionEvent event) {
+                return classicDrawer != null && classicDrawer.intercept(event) || super.onInterceptTouchEvent(event);
+            }
+            @Override public boolean onTouchEvent(MotionEvent event) {
+                return classicDrawer != null && classicDrawer.onTouchEvent(event) || super.onTouchEvent(event);
+            }
             @Override
             protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
                 super.onLayout(changed, left, top, right, bottom);
@@ -220,10 +266,26 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
             @Override
             protected void dispatchDraw(@NonNull Canvas canvas) {
+                final int color = getEstBackgroundColor();
+                if (insetLeft != 0) {
+                    canvas.drawRect(0, 0, insetLeft, getHeight(), Theme.fillingPaint(color));
+                }
+                if (insetRight != 0) {
+                    canvas.drawRect(getWidth() - insetRight, 0, getWidth(), getHeight(), Theme.fillingPaint(color));
+                }
+
                 super.dispatchDraw(canvas);
                 blur3_invalidateBlur();
+                blur3_updateFadeColors();
             }
         };
+    }
+
+    private int getEstBackgroundColor() {
+        return ColorUtils.blendARGB(
+                getThemedColor(Theme.key_windowBackgroundGray),
+                getThemedColor(Theme.key_windowBackgroundWhite),
+                viewPager != null ? viewPager.getPositionVisibility(0) : 1);
     }
 
     private boolean tabletLayout;
@@ -268,6 +330,11 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
     private void checkContactsTabBadge() {
         if (tabsView != null && tabs[INDEX_CONTACTS] != null) {
+            if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
+                tabs[INDEX_CONTACTS].setCounter(null, false, false);
+                if (swiftgramTabs != null) swiftgramTabs.sync(true);
+                return;
+            }
             final boolean hasPermission = Build.VERSION.SDK_INT >= 23 && ContactsController.hasContactsPermission();
             if (hasPermission) {
                 MessagesController.getGlobalNotificationsSettings().edit().putBoolean("askAboutContacts2", true).apply();
@@ -278,6 +345,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
                 tabs[INDEX_CONTACTS].setCounter(null, true, true);
             }
         }
+        if (swiftgramTabs != null) swiftgramTabs.sync(true);
     }
 
     @Override
@@ -290,37 +358,50 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
     @Override
     public View createView(Context context) {
+        classicDrawer = null;
+        swiftgramTabs = null;
         super.createView(context);
         tabletLayout = false;
 
         tabsView = new MainTabsLayout(context, resourceProvider);
         tabsView.setClipChildren(false);
-        boolean md3Navigation = org.telegram.ui.Components.DevGramMaterial3.navigationEnabled();
-        int tabsPadding = md3Navigation ? 0 : dp(DialogsActivity.MAIN_TABS_MARGIN + 4);
-        tabsView.setPadding(tabsPadding, tabsPadding, tabsPadding, tabsPadding);
-        tabsView.setMaxWidth(md3Navigation ? 0 : dp(328 + DialogsActivity.MAIN_TABS_MARGIN * 2));
+
+        // DevGram: iOS has separate Profile, Calls, Chats and Settings pages.
+        // The legacy contacts slot holds Profile; the legacy profile slot holds Settings.
+        boolean iosNav = org.telegram.ui.Components.DevGramMaterial3.iosNavigation();
 
         tabs = new GlassTabView[5];
         tabs[INDEX_CHATS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CHATS, R.string.MainTabsChats);
         tabs[INDEX_CONTACTS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CONTACTS, R.string.MainTabsContacts);
         tabs[INDEX_SETTINGS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.SETTINGS, R.string.Settings);
         tabs[INDEX_CALLS] = GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.CALLS, R.string.MainTabsCalls);
-        tabs[INDEX_PROFILE] = GlassTabView.createAvatar(context, resourceProvider, currentAccount, R.string.MainTabsProfile);
+        tabs[INDEX_PROFILE] = iosNav
+                ? GlassTabView.createMainTab(context, resourceProvider, GlassTabView.TabAnimation.SETTINGS, R.string.Settings)
+                : GlassTabView.createAvatar(context, resourceProvider, currentAccount, R.string.MainTabsProfile);
         tabs[INDEX_CHATS].setOnLongClickListener(this::openFoldersSelector);
         tabs[INDEX_CONTACTS].setOnLongClickListener(this::openContactsSelector);
         tabs[INDEX_CALLS].setOnLongClickListener(this::openCallsSelector);
-        tabs[INDEX_PROFILE].setOnLongClickListener(this::openAccountSelector);
+        if (!iosNav) {
+            tabs[INDEX_PROFILE].setOnLongClickListener(this::openAccountSelector);
+        }
 
         tabsView.addTabToIgnoreClick(tabs[INDEX_CHATS]);
         tabsView.addTabToIgnoreClick(tabs[INDEX_CONTACTS]);
         tabsView.addTabToIgnoreClick(tabs[INDEX_PROFILE]);
         tabsView.addTabToIgnoreClick(tabs[INDEX_CALLS]);
 
-        for (int index = 0; index < tabs.length; index++) {
-            final GlassTabView view = tabs[index];
+        // DevGram: порядок слева направо. В iOS-режиме — Контакты/Звонки/Чаты/Настройки
+        // (сверено по реальным скриншотам Swiftgram), таб «Настройки» (INDEX_SETTINGS) не
+        // используется вовсе — его роль в бывшем слоте профиля выполняет tabs[INDEX_PROFILE].
+        final int[] visualOrder = iosNav
+                ? new int[]{INDEX_CONTACTS, INDEX_CALLS, INDEX_CHATS, INDEX_PROFILE}
+                : new int[]{INDEX_CHATS, INDEX_CONTACTS, INDEX_SETTINGS, INDEX_CALLS, INDEX_PROFILE};
 
-            final int idx = index;
-            tabs[index].setOnClickListener(v -> {
+        for (int i = 0; i < visualOrder.length; i++) {
+            final int idx = visualOrder[i];
+            final GlassTabView view = tabs[idx];
+
+            view.setOnClickListener(v -> {
                 if (viewPager.isManualScrolling() || viewPager.isTouch()) {
                     return;
                 }
@@ -338,7 +419,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
                 viewPager.scrollToPosition(position);
             });
 
-            tabsView.addView(tabs[index]);
+            tabsView.addView(view);
             tabsView.setViewVisible(view, true, false);
         }
         checkUi_callTabVisible(getUserConfig().showCallsTab, false);
@@ -355,10 +436,6 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         iBlur3FactoryGlass.setLiquidGlassEffectAllowed(LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS));
 
         tabsViewBackground = iBlur3FactoryGlass.create(tabsView, BlurredBackgroundProviderImpl.mainTabs(resourceProvider));
-        // A full-width rectangular M3 bar looks especially heavy over gesture navigation.
-        // Keep the M3 item geometry, but present the bar as a rounded 28dp container.
-        tabsViewBackground.setRadius(md3Navigation ? dp(org.telegram.ui.Components.DevGramMaterial3.RADIUS_LARGE_DP) : dp(DialogsActivity.MAIN_TABS_HEIGHT / 2f));
-        tabsViewBackground.setPadding(md3Navigation ? 0 : dp(DialogsActivity.MAIN_TABS_MARGIN - 0.334f));
         tabsView.setBackground(tabsViewBackground);
 
         BlurredBackgroundDrawableViewFactory iBlur3FactoryFade = new BlurredBackgroundDrawableViewFactory(iBlur3SourceColor);
@@ -374,12 +451,34 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         tabsViewWrapper = new FrameLayout(context);
         tabsViewWrapper.setOnClickListener(v -> {});
         tabsViewWrapper.addView(tabsView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT,
-                org.telegram.ui.Components.DevGramMaterial3.mainTabsHeightDp(),
-                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,
-                md3Navigation ? org.telegram.ui.Components.DevGramMaterial3.HORIZONTAL_INSET_DP : 0, 0,
-                md3Navigation ? org.telegram.ui.Components.DevGramMaterial3.HORIZONTAL_INSET_DP : 0, 0));
+                LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        if (iosNav) {
+            tabsView.setAlpha(0f);
+            tabsView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            for (GlassTabView tab : tabs) tab.setEnabled(false);
+            swiftgramTabs = new org.telegram.ui.Components.DevGramSwiftgramTabBar(context,
+                    new GlassTabView[]{tabs[INDEX_CONTACTS], tabs[INDEX_CALLS], tabs[INDEX_CHATS], tabs[INDEX_PROFILE]}, () -> {
+                BaseFragment active = getCurrentVisibleFragment();
+                if (active instanceof DialogsActivity) ((DialogsActivity) active).search("", true);
+                else if (active != null && active.getActionBar() != null) active.getActionBar().openSearchField("", true);
+            });
+            swiftgramTabs.setLongPressHandler((index, anchor) -> {
+                if (index == 0) return openAccountSelector(anchor);
+                if (index == 1) return openCallsSelector(anchor);
+                if (index == 2) return openFoldersSelector(anchor);
+                return openAccountSelector(anchor);
+            });
+            swiftgramTabs.setGlass(
+                    iBlur3FactoryGlass.create(swiftgramTabs.platter(), BlurredBackgroundProviderImpl.mainTabs(resourceProvider)),
+                    iBlur3FactoryGlass.create(swiftgramTabs.searchButton(), BlurredBackgroundProviderImpl.mainTabs(resourceProvider)));
+            tabsViewWrapper.addView(swiftgramTabs, LayoutHelper.createFrame(-1,
+                    org.telegram.ui.Components.DevGramSwiftgramTabBar.heightDp(), Gravity.BOTTOM,
+                    org.telegram.messenger.DevGramSwiftgramDesign.NAVIGATION_INSET, 0,
+                    org.telegram.messenger.DevGramSwiftgramDesign.NAVIGATION_INSET, 0));
+        }
         tabsViewWrapper.setClipToPadding(false);
         contentView.addView(tabsViewWrapper, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM));
+        applyTabsBarGeometry();
 
         updateLayoutWrapper = new UpdateLayoutWrapper(context);
         contentView.addView(updateLayoutWrapper, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM));
@@ -391,7 +490,52 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
         updateLayout();
         checkUnreadCount(false);
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) {
+            viewPager.setPosition(posChats());
+            classicDrawer = new org.telegram.ui.Components.DevGramClassicDrawer(this);
+            contentView.addView(classicDrawer, LayoutHelper.createFrame(-1, -1));
+            tabsViewWrapper.setVisibility(View.GONE);
+            fadeView.setVisibility(View.GONE);
+        }
         return contentView;
+    }
+
+    // DevGram: форма/ширина/радиус нижнего бара (капсула MD3/iOS против классики) читались
+    // один раз в createView() в локальные переменные — если пользователь переключает пресет
+    // дизайна прямо в открытом приложении (без пересоздания MainTabsActivity), контейнер бара
+    // оставался в старой геометрии, а отдельные элементы таба (своя подсветка выбора,
+    // скользящий селектор долгого тапа) уже читают DevGramMaterial3 live и сразу перескакивали
+    // на новую — получался нахлёст из старой и новой формы. Вынесено в отдельный метод и
+    // перевызывается из onApplyWindowInsets(), чтобы контейнер тоже обновлялся.
+    private void applyTabsBarGeometry() {
+        if (tabsView == null || tabsViewWrapper == null) {
+            return;
+        }
+        boolean md3Navigation = org.telegram.ui.Components.DevGramMaterial3.navigationEnabled();
+        boolean iosNavigation = org.telegram.ui.Components.DevGramMaterial3.iosNavigation();
+        boolean pill = md3Navigation || iosNavigation;
+
+        int tabsPadding = pill ? 0 : dp(DialogsActivity.MAIN_TABS_MARGIN + 4);
+        tabsView.setPadding(tabsPadding, tabsPadding, tabsPadding, tabsPadding);
+        tabsView.setMaxWidth(pill ? 0 : dp(328 + DialogsActivity.MAIN_TABS_MARGIN * 2));
+
+        if (tabsViewBackground != null) {
+            tabsViewBackground.setRadius(pill ? dp(org.telegram.ui.Components.DevGramMaterial3.RADIUS_LARGE_DP) : dp(DialogsActivity.MAIN_TABS_HEIGHT / 2f));
+            tabsViewBackground.setPadding(pill ? 0 : dp(DialogsActivity.MAIN_TABS_MARGIN - 0.334f));
+        }
+
+        final int inset = pill ? dp(org.telegram.ui.Components.DevGramMaterial3.HORIZONTAL_INSET_DP) : 0;
+        final int height = dp(org.telegram.ui.Components.DevGramMaterial3.mainTabsHeightDp());
+        final ViewGroup.LayoutParams rawLp = tabsView.getLayoutParams();
+        if (rawLp instanceof FrameLayout.LayoutParams) {
+            final FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
+            if (lp.height != height || lp.leftMargin != inset || lp.rightMargin != inset) {
+                lp.height = height;
+                lp.leftMargin = inset;
+                lp.rightMargin = inset;
+                tabsView.setLayoutParams(lp);
+            }
+        }
     }
 
     private void checkUnreadCount(boolean animated) {
@@ -406,6 +550,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         } else {
             tabs[INDEX_CHATS].setCounter(null, false, animated);
         }
+        if (swiftgramTabs != null) swiftgramTabs.sync(animated);
     }
 
     public boolean openContactsSelector(View anchor) {
@@ -420,11 +565,15 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             presentFragment(new CallLogActivity(args));
         });
         o.addChecked(UserConfig.getInstance(currentAccount).syncContacts, getString(R.string.SyncContacts), this::forkToggleSyncContacts);
-        o.add(R.drawable.msg_archive_hide, "Скрыть кнопку", () -> {
-            getUserConfig().setShowContactsTab(false);
-            checkUi_contactsTabVisible(false, true);
-            NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.contactsTabVisibleToggled);
-        });
+        // DevGram: в iOS-режиме «Контакты» нельзя скрыть из нижнего меню (как в
+        // Settings.app/Telegram-iOS) — пункт скрытия просто не показываем.
+        if (!org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) {
+            o.add(R.drawable.msg_archive_hide, "Скрыть кнопку", () -> {
+                getUserConfig().setShowContactsTab(false);
+                checkUi_contactsTabVisible(false, true);
+                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.contactsTabVisibleToggled);
+            });
+        }
         o.setBlur(true);
         o.translate(0, -dp(4));
         o.setGravity(Gravity.LEFT);
@@ -471,18 +620,22 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         if (getContext() == null || getParentActivity() == null) return false;
         final ItemOptions o = ItemOptions.makeOptions(this, anchor);
         o.add(R.drawable.menu_call_create, getString(R.string.GroupCallCreate2), () -> CallLogActivity.openCreateCall(this));
-        if (getUserConfig().showCallsTab) {
-            o.add(R.drawable.msg_archive_hide, getString(R.string.HideCallTab), () -> {
-                getUserConfig().setShowCallsTab(false);
-                checkUi_callTabVisible(false, true);
-                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
-            });
-        } else {
-            o.add(R.drawable.menu_add_tab_24, getString(R.string.GroupCallShowInMainTabs), () -> {
-                getUserConfig().setShowCallsTab(true);
-                checkUi_callTabVisible(true, true);
-                NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
-            });
+        // DevGram: в iOS-режиме «Звонки» нельзя скрыть из нижнего меню (как в
+        // Settings.app/Telegram-iOS) — пункт скрытия/показа просто не показываем.
+        if (!org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) {
+            if (getUserConfig().showCallsTab) {
+                o.add(R.drawable.msg_archive_hide, getString(R.string.HideCallTab), () -> {
+                    getUserConfig().setShowCallsTab(false);
+                    checkUi_callTabVisible(false, true);
+                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+                });
+            } else {
+                o.add(R.drawable.menu_add_tab_24, getString(R.string.GroupCallShowInMainTabs), () -> {
+                    getUserConfig().setShowCallsTab(true);
+                    checkUi_callTabVisible(true, true);
+                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.callTabsVisibleToggled);
+                });
+            }
         }
         o.setBlur(true);
         o.translate(0, -dp(4));
@@ -509,6 +662,28 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             title = Emoji.replaceEmoji(title, folderItem.getTextView().getPaint().getFontMetricsInt(), false);
             if (!folder.isDefault()) {
                 title = MessageObject.replaceAnimatedEmoji(title, folder.entities, folderItem.getTextView().getPaint().getFontMetricsInt());
+            }
+            final int unreadCount = folder.isDefault()
+                    ? MessagesStorage.getInstance(currentAccount).getMainUnreadCount()
+                    : folder.unreadCount;
+            if (unreadCount > 0) {
+                final SpannableStringBuilder titleWithCounter = new SpannableStringBuilder(title);
+                final int counterStart = titleWithCounter.length();
+                titleWithCounter.append(String.valueOf(unreadCount));
+                titleWithCounter.setSpan(
+                        new FolderCounterSpan(unreadCount, hasUnmutedUnreadDialogs(folder)),
+                        counterStart,
+                        titleWithCounter.length(),
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                );
+                title = titleWithCounter;
+                folderItem.setContentDescription(
+                        TextUtils.concat(
+                                folder.isDefault() ? getString(R.string.FilterAllChats) : folder.name,
+                                "\n",
+                                LocaleController.formatPluralString("AccDescrUnreadCount", unreadCount)
+                        )
+                );
             }
             folderItem.setEmojiCacheType(folder.title_noanimate ? AnimatedEmojiDrawable.CACHE_TYPE_NOANIMATE_FOLDER : AnimatedEmojiDrawable.CACHE_TYPE_MESSAGES);
             final int color = getMessagesController().folderTags ? folder.color : -1;
@@ -539,16 +714,84 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         return true;
     }
 
+    private boolean hasUnmutedUnreadDialogs(MessagesController.DialogFilter folder) {
+        final MessagesController messagesController = getMessagesController();
+        final ArrayList<TLRPC.Dialog> dialogs = folder.isDefault()
+                ? messagesController.getDialogs(0)
+                : messagesController.getAllDialogs();
+        for (int i = 0; i < dialogs.size(); i++) {
+            final TLRPC.Dialog dialog = dialogs.get(i);
+            if (!folder.isDefault()) {
+                long dialogId = dialog.id;
+                if (DialogObject.isEncryptedDialog(dialogId)) {
+                    final TLRPC.EncryptedChat encryptedChat = messagesController.getEncryptedChat(DialogObject.getEncryptedChatId(dialogId));
+                    if (encryptedChat != null) {
+                        dialogId = encryptedChat.user_id;
+                    }
+                }
+                if (!folder.includesDialog(getAccountInstance(), dialogId, dialog)) {
+                    continue;
+                }
+            }
+            if ((messagesController.getDialogUnreadCount(dialog) > 0 || dialog.unread_mark)
+                    && !messagesController.isDialogMuted(dialog.id, 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private class FolderCounterSpan extends ReplacementSpan {
+
+        private static final float HEIGHT_DP = 17.333f;
+        private final String count;
+        private final boolean hasUnmutedUnreadDialogs;
+        private final TextPaint textPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint backgroundPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float counterWidth;
+
+        FolderCounterSpan(int count, boolean hasUnmutedUnreadDialogs) {
+            this.count = String.valueOf(count);
+            this.hasUnmutedUnreadDialogs = hasUnmutedUnreadDialogs;
+            textPaint.setTextSize(AndroidUtilities.dpf2(11));
+            textPaint.setTypeface(AndroidUtilities.bold());
+            counterWidth = Math.max(dp(HEIGHT_DP - 10), textPaint.measureText(this.count)) + dp(10);
+        }
+
+        @Override
+        public int getSize(@NonNull Paint paint, CharSequence text, int start, int end, @Nullable Paint.FontMetricsInt fm) {
+            return (int) Math.ceil(dp(5) + counterWidth);
+        }
+
+        @Override
+        public void draw(@NonNull Canvas canvas, CharSequence text, int start, int end, float x, int top, int y, int bottom, @NonNull Paint paint) {
+            final float left = x + dp(5);
+            final float centerY = (top + bottom) / 2f + dp(1);
+            final float halfHeight = dp(HEIGHT_DP) / 2f;
+            backgroundPaint.setColor(getThemedColor(
+                hasUnmutedUnreadDialogs ?
+                    Theme.key_featuredStickers_addButton :
+                    Theme.key_chats_tabUnreadUnactiveBackground
+            ));
+            textPaint.setColor(getThemedColor(Theme.key_actionBarDefault));
+            AndroidUtilities.rectTmp.set(left, centerY - halfHeight, left + counterWidth, centerY + halfHeight);
+            canvas.drawRoundRect(AndroidUtilities.rectTmp, halfHeight, halfHeight, backgroundPaint);
+            final Paint.FontMetrics fontMetrics = textPaint.getFontMetrics();
+            final float baseline = centerY - (fontMetrics.ascent + fontMetrics.descent) / 2f;
+            canvas.drawText(count, left + (counterWidth - textPaint.measureText(count)) / 2f, baseline, textPaint);
+        }
+    }
+
     private void openFolder(int folderId) {
-        if (viewPager.getCurrentPosition() == POSITION_CHATS && dialogsActivity != null) {
+        if (viewPager.getCurrentPosition() == posChats() && dialogsActivity != null) {
             dialogsActivity.scrollToFolder(folderId);
         } else {
             if (dialogsActivity == null) {
                 prepareDialogsActivity(null);
             }
             pendingFolderId = folderId;
-            selectTab(POSITION_CHATS, true);
-            viewPager.scrollToPosition(POSITION_CHATS);
+            selectTab(posChats(), true);
+            viewPager.scrollToPosition(posChats());
         }
     }
 
@@ -580,6 +823,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             });
         }
 
+        // DevGram: много аккаунтов — меню ограничено по высоте и листается пальцем у края
+        final boolean manyAccounts = accountNumbers.size() >= 6;
         if (accountNumbers.size() > 0) {
             if (o.getItemsCount() > 0) o.addGap();
             for (int acc : accountNumbers) {
@@ -594,6 +839,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
                 });
                 o.addView(btn, LayoutHelper.createLinear(230, 48));
             }
+        }
+        if (manyAccounts) {
+            o.setMaxHeight((int) (AndroidUtilities.displaySize.y * 0.55f));
         }
 
         o.setBlur(true);
@@ -673,7 +921,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             if (currentPosition != posProfile()) {
                 dropFragmentAtPosition(posProfile());
             }
-            if (pendingFolderId != null && currentPosition == POSITION_CHATS && dialogsActivity != null) {
+            if (pendingFolderId != null && currentPosition == posChats() && dialogsActivity != null) {
                 dialogsActivity.scrollToFolder(pendingFolderId);
                 pendingFolderId = null;
             }
@@ -695,23 +943,28 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
         checkUi_fadeView();
         blur3_invalidateBlur();
+        contentView.invalidate();
     }
 
 
     @Override
     protected int getFragmentsCount() {
-        return getUserConfig().showContactsTab ? TABS_COUNT : TABS_COUNT - 1;
+        return org.telegram.ui.Components.DevGramMaterial3.iosNavigation() || getUserConfig().showContactsTab ? TABS_COUNT : TABS_COUNT - 1;
     }
 
     @Override
     protected int getStartPosition() {
-        return POSITION_CHATS;
+        return posChats();
     }
 
     private DialogsActivity dialogsActivity;
 
     @Override
     public boolean onBackPressed(boolean invoked) {
+        if (classicDrawer != null && classicDrawer.isOpen()) {
+            if (invoked) classicDrawer.close(null);
+            return false;
+        }
         final boolean result = super.onBackPressed(invoked);
         if (result) {
             final int startPosition = getStartPosition();
@@ -725,6 +978,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         return result;
     }
 
+    public boolean canUseSystemBack() {
+        return (classicDrawer == null || !classicDrawer.isOpen()) && viewPager != null && !viewPager.isManualScrolling() && !viewPager.isTouch()
+            && viewPager.getCurrentPosition() == getStartPosition() && !hasShownSheet()
+            && getCurrentVisibleFragment() instanceof DialogsActivity
+            && ((DialogsActivity) getCurrentVisibleFragment()).canUseSystemBack();
+    }
+
     public DialogsActivity prepareDialogsActivity(Bundle bundle) {
         if (bundle == null) {
             bundle = new Bundle();
@@ -733,26 +993,34 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         bundle.putBoolean("hasMainTabs", true);
         dialogsActivity = new DialogsActivity(bundle);
         dialogsActivity.setMainTabsActivityController(new MainTabsActivityControllerImpl());
-        putFragmentAtPosition(POSITION_CHATS, dialogsActivity);
+        dialogsActivity.setClassicDrawerOpener(this::openClassicDrawer);
+        putFragmentAtPosition(posChats(), dialogsActivity);
         return dialogsActivity;
     }
 
     @Override
     protected BaseFragment createBaseFragmentAt(int position) {
-        if (position == POSITION_CHATS) {
+        if (position == posChats()) {
             Bundle args = new Bundle();
             args.putBoolean("hasMainTabs", true);
             dialogsActivity = new DialogsActivity(args);
             dialogsActivity.setMainTabsActivityController(new MainTabsActivityControllerImpl());
+            dialogsActivity.setClassicDrawerOpener(this::openClassicDrawer);
             return dialogsActivity;
-        } else if (getUserConfig().showContactsTab && position == POSITION_CONTACTS) {
+        } else if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") && position == posContacts()) {
+            Bundle args = new Bundle();
+            args.putLong("user_id", getUserConfig().getClientUserId());
+            args.putBoolean("my_profile", true);
+            args.putBoolean("hasMainTabs", true);
+            return new ProfileActivity(args);
+        } else if (getUserConfig().showContactsTab && position == posContacts()) {
             Bundle args = new Bundle();
             args.putBoolean("needPhonebook", true);
             args.putBoolean("needFinishFragment", false);
             args.putBoolean("hasMainTabs", true);
             return new ContactsActivity(args);
         } else if (position == posCallsOrSettings()) {
-            if (getUserConfig().showCallsTab) {
+            if (org.telegram.ui.Components.DevGramMaterial3.iosNavigation() || getUserConfig().showCallsTab) {
                 Bundle args = new Bundle();
                 args.putBoolean("needFinishFragment", false);
                 args.putBoolean("hasMainTabs", true);
@@ -762,6 +1030,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             args.putBoolean("hasMainTabs", true);
             return new SettingsActivity(args);
         } else if (position == posProfile()) {
+            // DevGram: в iOS-режиме бывший слот профиля занят «Настройками» — свой профиль
+            // доступен на первой вкладке и из карточки «Мой профиль» в Настройках.
+            if (org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) {
+                Bundle args = new Bundle();
+                args.putBoolean("hasMainTabs", true);
+                return new SettingsActivity(args);
+            }
             Bundle args = new Bundle();
             args.putLong("user_id", UserConfig.getInstance(currentAccount).getClientUserId());
             args.putBoolean("my_profile", true);
@@ -785,9 +1060,11 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             GlassTabView tab = tabs[a];
             tab.setSelected(indexToPosition(a) == position, animated);
         }
+        if (swiftgramTabs != null) swiftgramTabs.sync(animated);
     }
 
     public void setGestureSelectedOverride(float animatedPosition, boolean allow) {
+        if (swiftgramTabs != null) swiftgramTabs.setPageProgress(animatedPosition, allow);
         for (int index = 0; index < tabs.length; index++) {
             final int position = indexToPosition(index);
             final float visibility = Math.max(0, 1f - Math.abs(position - animatedPosition));
@@ -808,8 +1085,12 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
         }
 
-        default BlurredBackgroundSourceRenderNode getGlassSource() {
+        default GlassSource getGlassSource() {
             return null;
+        }
+
+        default GlassSource getFrostedGlassSource() {
+            return getGlassSource();
         }
     }
 
@@ -824,6 +1105,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     }
 
     private boolean canScrollInternal(MotionEvent ev, boolean forward) {
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) return false;
         final BaseFragment fragment = getCurrentVisibleFragment();
         if (fragment instanceof TabFragmentDelegate) {
             final TabFragmentDelegate delegate = (TabFragmentDelegate) fragment;
@@ -838,11 +1120,18 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     /* * */
 
     private int navigationBarHeight;
+    private int insetLeft;
+    private int insetRight;
 
     @NonNull
     @Override
     protected WindowInsetsCompat onApplyWindowInsets(@NonNull View v, @NonNull WindowInsetsCompat insets) {
-        navigationBarHeight = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom;
+        final Insets systemInsets = AndroidUtilities.getDefaultWindowInsets(insets, false);
+
+        insetLeft = systemInsets.left;
+        insetRight = systemInsets.right;
+
+        navigationBarHeight = systemInsets.bottom;
         final boolean isUpdateLayoutVisible = updateLayoutWrapper.isUpdateLayoutVisible();
         final int updateLayoutHeight = isUpdateLayoutVisible ? dp(UpdateLayoutWrapper.HEIGHT) : 0;
         updateLayoutWrapper.setPadding(0, 0, 0, navigationBarHeight);
@@ -862,13 +1151,16 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
                 bottomMargin = Math.max(bottomMargin, navigationBarHeight + dp(org.telegram.ui.Components.DevGramMaterial3.mainTabsHeightDp()));
             }
             lp = (ViewGroup.MarginLayoutParams) viewPager.getLayoutParams();
-            if (lp.bottomMargin != bottomMargin) {
+            if (lp.bottomMargin != bottomMargin || lp.leftMargin != systemInsets.left || lp.rightMargin != systemInsets.right) {
+                lp.leftMargin = systemInsets.left;
+                lp.rightMargin = systemInsets.right;
                 lp.bottomMargin = bottomMargin;
                 viewPager.setLayoutParams(lp);
             }
         }
 
-        tabsViewWrapper.setPadding(0, 0, 0, navigationBarHeight);
+        tabsViewWrapper.setPadding(systemInsets.left, 0, systemInsets.right,
+                navigationBarHeight + (swiftgramTabs != null ? dp(8) : 0));
 
         final WindowInsetsCompat consumed = isUpdateLayoutVisible ?
             insets.inset(0, 0, 0, navigationBarHeight) : insets;
@@ -915,6 +1207,13 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         } else if (id == NotificationCenter.needSetDayNightTheme) {
             clearAllHiddenFragments();
         } else if (id == NotificationCenter.contactsTabVisibleToggled) {
+            if (org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) {
+                checkContactsTabBadge();
+                return;
+            }
+            // DevGram: только точечный сдвиг в рамках одной и той же (стоковой) схемы позиций —
+            // смена схемы целиком (вход/выход из iOS-режима) обрабатывается отдельно,
+            // см. mainTabsSchemeChanged ниже.
             // DevGram: остаёмся на текущем табе и сохраняем его состояние/скролл
             final boolean nowShown = getUserConfig().showContactsTab;
             final BaseFragment cur = getCurrentVisibleFragment();
@@ -924,7 +1223,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             } else if (cur instanceof CallLogActivity || cur instanceof SettingsActivity) {
                 target = posCallsOrSettings();
             } else {
-                target = POSITION_CHATS;
+                target = posChats();
             }
             checkUi_contactsTabVisible(nowShown, false);
             // переставляем существующие фрагменты по новым позициям (не пересоздаём -> скролл сохраняется)
@@ -932,22 +1231,33 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
                 moveFragment(2, 3); // профиль 2->3
                 moveFragment(1, 2); // звонки/настройки 1->2, позиция 1 (контакты) освобождается
             } else {
-                destroyFragmentAt(POSITION_CONTACTS); // убрать контакты
+                destroyFragmentAt(posContacts());
                 moveFragment(2, 1); // звонки/настройки 2->1
                 moveFragment(3, 2); // профиль 3->2
             }
             rebuildPagerAt(target);
             selectTab(target, false);
         } else if (id == NotificationCenter.callTabsVisibleToggled) {
+            if (org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) return;
+            // DevGram: только точечный сдвиг в рамках одной и той же (стоковой) схемы —
+            // смена схемы целиком см. mainTabsSchemeChanged ниже.
             final boolean callTabsVisible = getUserConfig().showCallsTab;
             checkUi_callTabVisible(callTabsVisible, true);
             if (viewPager != null && viewPager.getCurrentPosition() == posCallsOrSettings()) {
-                viewPager.scrollToPosition(POSITION_CHATS);
-                selectTab(POSITION_CHATS, true);
+                viewPager.scrollToPosition(posChats());
+                selectTab(posChats(), true);
                 dropCallsFragmentAfterPageScroll = true;
             } else {
                 dropFragmentAtPosition(posCallsOrSettings());
             }
+        } else if (id == NotificationCenter.mainTabsSchemeChanged) {
+            // DevGram: вход/выход из iOS-режима — полная смена схемы позиций, а не точечный
+            // сдвиг. Чистим кэш фрагментов целиком; кнопки/порядок таб-бара пересоберутся
+            // через clearViews() (см. DevGramCategoryActivity.refreshThenRebuildAppearanceScreens()),
+            // когда пользователь вернётся на этот экран.
+            checkUi_contactsTabVisible(getUserConfig().showContactsTab, false);
+            checkUi_callTabVisible(getUserConfig().showCallsTab, false);
+            rebuildTabs(posChats());
         } else if (id == NotificationCenter.mainUserInfoChanged) {
             if (tabs != null && tabs[INDEX_PROFILE] != null) {
                 tabs[INDEX_PROFILE].updateUserAvatar(currentAccount);
@@ -958,12 +1268,11 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
     }
 
     private NotificationCenter.ObserversGroup observersGroup;
-    private NotificationCenter.ObserversGroup globalObserversGroup;
-
 
     @Override
     public boolean onFragmentCreate() {
-        observersGroup = NotificationCenter.getInstance(currentAccount).createObserversGroup(this)
+        observersGroup = NotificationCenter.getInstance(currentAccount)
+            .createObserversGroup(this)
             .add(NotificationCenter.fileLoaded)
             .add(NotificationCenter.fileLoadProgressChanged)
             .add(NotificationCenter.fileLoadFailed)
@@ -971,13 +1280,12 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             .add(NotificationCenter.updateInterfaces)
             .add(NotificationCenter.callTabsVisibleToggled)
             .add(NotificationCenter.contactsTabVisibleToggled)
+            .add(NotificationCenter.mainTabsSchemeChanged)
             .add(NotificationCenter.mainUserInfoChanged)
-            .add(NotificationCenter.contactsPermissionBadgeCheck);
-
-        globalObserversGroup = NotificationCenter.getGlobalInstance().createObserversGroup(this)
-            .add(NotificationCenter.appUpdateAvailable)
-            .add(NotificationCenter.appUpdateLoading)
-            .add(NotificationCenter.needSetDayNightTheme);
+            .add(NotificationCenter.contactsPermissionBadgeCheck)
+            .addGlobal(NotificationCenter.appUpdateAvailable)
+            .addGlobal(NotificationCenter.appUpdateLoading)
+            .addGlobal(NotificationCenter.needSetDayNightTheme);
 
         return super.onFragmentCreate();
     }
@@ -991,10 +1299,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
             observersGroup.removeAllObservers();
             observersGroup = null;
         }
-        if (globalObserversGroup != null) {
-            globalObserversGroup.removeAllObservers();
-            globalObserversGroup = null;
-        }
+
         super.onFragmentDestroy();
     }
 
@@ -1010,6 +1315,7 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         if (viewPager == null || fadeView == null) {
             return;
         }
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) { fadeView.setVisibility(View.GONE); return; }
 
         final float animatedPosition = viewPager.getPositionAnimated();
         final float isProfile = 1f - MathUtils.clamp(Math.abs(posProfile() - animatedPosition), 0, 1);
@@ -1028,6 +1334,8 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         if (tabsView == null || updateLayoutWrapper == null) {
             return;
         }
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) { tabsViewWrapper.setVisibility(View.GONE); return; }
+        tabsViewWrapper.setVisibility(View.VISIBLE);
         final boolean isUpdateLayoutVisible = updateLayoutWrapper.isUpdateLayoutVisible();
         final int updateLayoutHeight = isUpdateLayoutVisible ? dp(UpdateLayoutWrapper.HEIGHT) : 0;
         final int normalY = -(updateLayoutHeight);
@@ -1039,8 +1347,19 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         tabsViewWrapper.setTranslationY(lerp(hiddenY, normalY, factor));
         tabsView.setClickable(factor > 1);
         tabsView.setEnabled(factor > 1);
-        tabsView.setAlpha(factor);
-        tabsView.setVisibility(factor > 0 ? View.VISIBLE : View.GONE);
+        if (swiftgramTabs != null) {
+            // Native controllers retain selection/click handlers, but never paint
+            // their old bar underneath the source-derived glass presentation.
+            tabsView.setAlpha(0f);
+            // Keep anchors laid out and logically visible for native long-press
+            // menus; alpha, disabled controls and accessibility hide the old bar.
+            tabsView.setVisibility(factor > 0 ? View.VISIBLE : View.INVISIBLE);
+            swiftgramTabs.setAlpha(factor);
+            swiftgramTabs.setVisibility(factor > 0 ? View.VISIBLE : View.INVISIBLE);
+        } else {
+            tabsView.setAlpha(factor);
+            tabsView.setVisibility(factor > 0 ? View.VISIBLE : View.GONE);
+        }
     }
 
     private void checkUi_callTabVisible(boolean callTabsVisible, boolean animated) {
@@ -1122,6 +1441,9 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
 
     private void showAccountChangeHint() {
         if (accountSwitchHintShown) return;
+        // DevGram: в iOS-режиме на месте профиля — таб «Настройки» без долгого тапа для
+        // переключения аккаунта (это не тот жест), подсказку не показываем.
+        if (org.telegram.ui.Components.DevGramMaterial3.iosNavigation()) return;
 
         if (accountSwitchHint == null && HintsController.Hint.AccountSwitchHint.show()) {
             AndroidUtilities.runOnUIThread(() -> {
@@ -1168,8 +1490,16 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
         iBlur3SourceTabGlass.updateDisplayListIfNeeded();
     }
 
+    private void blur3_updateFadeColors() {
+        iBlur3SourceColor.setColor(getEstBackgroundColor());
+        if (fadeView != null) {
+            fadeView.invalidate();
+        }
+    }
+
     private void blur3_updateColors() {
-        iBlur3SourceColor.setColor(getThemedColor(Theme.key_windowBackgroundWhite));
+        if (classicDrawer != null) classicDrawer.updateColors();
+        blur3_updateFadeColors();
         if (tabsViewBackground != null) {
             tabsViewBackground.updateColors();
         }
@@ -1185,5 +1515,10 @@ public class MainTabsActivity extends ViewPagerActivity implements NotificationC
                 tabView.updateColorsLottie();
             }
         }
+    }
+
+    @Override
+    public EdgeToEdgeSupportMode getEdgeToEdgeSupportMode() {
+        return EdgeToEdgeSupportMode.FULL;
     }
 }

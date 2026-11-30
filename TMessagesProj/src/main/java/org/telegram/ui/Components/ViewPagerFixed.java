@@ -60,6 +60,22 @@ import java.util.ArrayList;
 
 public class ViewPagerFixed extends FrameLayout {
 
+    public interface OnScrollListener {
+        void onScrolled(int dx);
+    }
+
+    private final ArrayList<OnScrollListener> onScrollListeners = new ArrayList<>();
+
+    public void addOnScrollListener(@NonNull OnScrollListener listener) {
+        if (!onScrollListeners.contains(listener)) {
+            onScrollListeners.add(listener);
+        }
+    }
+
+    public void removeOnScrollListener(@NonNull OnScrollListener listener) {
+        onScrollListeners.remove(listener);
+    }
+
     private Theme.ResourcesProvider resourcesProvider;
     public int currentPosition;
     public float currentProgress = 1f;
@@ -233,6 +249,12 @@ public class ViewPagerFixed extends FrameLayout {
         updateViewForIndex(1);
 
         onTabPageSelected(page, forward);
+        // страница могла не создаться (позиция вне диапазона / адаптер не готов) —
+        // не дёргаем setTranslationX на null (иначе NPE при клике по вкладке)
+        if (viewPages[1] == null) {
+            nextPosition = -1;
+            return false;
+        }
         final int tX = viewPages[0] != null ? viewPages[0].getMeasuredWidth() : 0;
         if (forward) {
             setTranslationX(viewPages[1], tX);
@@ -243,7 +265,7 @@ public class ViewPagerFixed extends FrameLayout {
         manualScrolling = ValueAnimator.ofFloat(0, 1);
         manualScrolling.addUpdateListener(anm -> {
             float progress = (float) anm.getAnimatedValue();
-            if (viewPages[1] == null) {
+            if (viewPages[1] == null || viewPages[0] == null) {
                 return;
             }
             if (animatingForward) {
@@ -412,7 +434,10 @@ public class ViewPagerFixed extends FrameLayout {
     }
 
     protected void setTranslationX(View view, float tx) {
-        view.setTranslationX(tx);
+        // DevGram: страница вкладки могла не создаться/пересоздаться — не падаем на null.
+        if (view != null) {
+            view.setTranslationX(tx);
+        }
     }
 
     protected void invalidateBlur() {
@@ -900,7 +925,7 @@ public class ViewPagerFixed extends FrameLayout {
             onItemSelected(viewPages[0], oldView, currentPosition, oldPosition);
             setTranslationX(viewPages[0], 0);
             if (tabsView != null) {
-                tabsView.selectTab(currentPosition, nextPosition, currentProgress);
+                tabsView.selectTab(nextPosition, currentPosition, currentProgress);
             }
             onTabAnimationUpdate(true);
         }
@@ -1407,7 +1432,7 @@ public class ViewPagerFixed extends FrameLayout {
 
                 tabWidth = currentTab.titleWidth + (countWidth != 0 ? countWidth + dp(6 * (counterText != null ? 1.0f : editingStartAnimationProgress)) : 0);
                 int textX = (getMeasuredWidth() - tabWidth) / 2;
-                if (currentTab.title == null && currentText != null || !currentTab.title.equals(currentText)) {
+                if (currentTab.title == null && currentText != null || !TextUtils.equals(currentTab.title, currentText)) {
                     currentText = currentTab.title = Emoji.replaceEmoji(currentTab.title, textPaint.getFontMetricsInt(), false);
                     if (this.text != null) {
                         this.text.detach();

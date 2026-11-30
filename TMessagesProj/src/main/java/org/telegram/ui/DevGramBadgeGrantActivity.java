@@ -1,9 +1,7 @@
 /*
- * DevGram: экран выдачи значка конкретному ID (отдельный фрагмент, НЕ диалог).
- * Диалог-фрагмент держит только одно окно, поэтому меню выбора эмодзи/подписи закрывало бы
- * форму. Здесь форма — полноценный экран: меню и пикер эмодзи открываются поверх и не рушат её.
- * Флоу: значок (готовый ИЛИ любой эмодзи/премиум через пикер как в чате) + подпись (готовая ИЛИ
- * своя, {name} = имя профиля) -> «Выдать».
+ * DevGram: экран выдачи значка конкретному ID (отдельный фрагмент, НЕ диалог — иначе пикер эмодзи
+ * закрывал бы форму). Сверху готовые роли в одно касание (значок + подпись + доступ), ниже живое
+ * превью, а «Тонкая настройка» (любой эмодзи, своя подпись, доступ) свёрнута.
  */
 
 package org.telegram.ui;
@@ -18,12 +16,11 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 
+import org.telegram.messenger.DevGramLocale;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DevGramBadges;
-import org.telegram.messenger.LocaleController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserObject;
@@ -34,18 +31,23 @@ import org.telegram.ui.ActionBar.ActionBar;
 import org.telegram.ui.ActionBar.AlertDialog;
 import org.telegram.ui.ActionBar.BaseFragment;
 import org.telegram.ui.ActionBar.Theme;
+import org.telegram.ui.Cells.TextCheckCell;
 import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
 import org.telegram.ui.Components.EditTextBoldCursor;
+import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.LayoutHelper;
+
+import java.util.ArrayList;
 
 public class DevGramBadgeGrantActivity extends BaseFragment {
 
     private final long dialogId;
     private long selEmojiId = DevGramBadges.EMOJI_TEAM;
-    private String selText = DevGramBadges.READY_TEXTS[0];
+    private String selText = DevGramBadges.getReadyTexts()[0];
     private int selAccess = DevGramBadges.ACCESS_DEVELOPER | DevGramBadges.ACCESS_SUPPORTER;
+    private boolean backgroundWithoutReview;
 
     private TextView emojiRow;
     private TextView textRow;
@@ -53,9 +55,27 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
     private TextView previewTitle;
     private TextView previewText;
     private final TextView[] emojiOptions = new TextView[DevGramBadges.READY_EMOJI.length + 1];
-    private final TextView[] textOptions = new TextView[DevGramBadges.READY_TEXTS.length + 1];
+    private final TextView[] textOptions = new TextView[DevGramBadges.getReadyTexts().length + 1];
     private final TextView[] accessOptions = new TextView[2];
     private SelectAnimatedEmojiDialog.SelectAnimatedEmojiDialogWindow pickerPopup;
+    private BackupImageView nameBadge;
+    private long shownEmojiId;
+    private final ArrayList<View> presetViews = new ArrayList<>();
+    private final ArrayList<Preset> presets = new ArrayList<>();
+
+    // Готовая роль: значок + подпись + доступ одной кнопкой
+    private static class Preset {
+        final String title, subtitle, text;
+        final long emojiId;
+        final int access;
+        Preset(String title, String subtitle, long emojiId, String text, int access) {
+            this.title = title;
+            this.subtitle = subtitle;
+            this.emojiId = emojiId;
+            this.text = text;
+            this.access = access;
+        }
+    }
 
     public DevGramBadgeGrantActivity(long dialogId) {
         this.dialogId = dialogId;
@@ -64,6 +84,7 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
             selEmojiId = current.emojiId;
             selText = current.text;
             selAccess = current.access;
+            backgroundWithoutReview = current.backgroundWithoutReview;
         }
     }
 
@@ -71,26 +92,12 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         return id < 0 ? -id : id;
     }
 
-    private static String shortText(String t) {
-        if (t == null) return "";
-        t = t.replace("{name}", "").trim();
-        return t.length() > 40 ? t.substring(0, 40) + "…" : t;
-    }
-
-    private static String emojiLabel(long emojiId) {
-        for (int i = 0; i < DevGramBadges.READY_EMOJI.length; i++) {
-            if (DevGramBadges.READY_EMOJI[i] == emojiId) {
-                return DevGramBadges.READY_EMOJI_LABELS[i];
-            }
-        }
-        return "свой эмодзи";
-    }
-
     @Override
     public View createView(Context context) {
+        boolean existing = DevGramBadges.badgeOf(dialogId) != null;
         actionBar.setBackButtonImage(R.drawable.ic_ab_back);
         actionBar.setAllowOverlayTitle(true);
-        actionBar.setTitle(DevGramBadges.badgeOf(dialogId) == null ? "Новый значок" : "Изменить значок");
+        actionBar.setTitle(existing ? DevGramLocale.text("Изменить значок") : DevGramLocale.text("Новый значок"));
         actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
             @Override
             public void onItemClick(int id) {
@@ -105,7 +112,7 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
 
         ScrollView scroll = new ScrollView(context);
         scroll.setClipToPadding(false);
-        scroll.setPadding(0, 0, 0, AndroidUtilities.dp(88));
+        scroll.setPadding(0, 0, 0, AndroidUtilities.dp(existing ? 130 : 88));
 
         LinearLayout box = new LinearLayout(context);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -113,27 +120,36 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
 
         box.addView(createRecipientCard(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
-        box.addView(header(context, "Значок"), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 4, 18, 4, 8));
-        box.addView(createEmojiChoices(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-
-        box.addView(header(context, "Подпись"), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 4, 18, 4, 8));
-        box.addView(createTextChoices(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-
-        box.addView(header(context, "Доступ к функциям"), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 4, 18, 4, 8));
-        box.addView(createAccessChoices(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
-
-        box.addView(header(context, "Предпросмотр"), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 4, 18, 4, 8));
+        box.addView(header(context, DevGramLocale.text("Предпросмотр")), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 4, 18, 4, 8));
         box.addView(createPreviewCard(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        box.addView(header(context, DevGramLocale.text("Роль")), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 4, 18, 4, 8));
+        box.addView(createPresets(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
+        box.addView(createFineTuning(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 14, 0, 0));
+
+        box.addView(header(context, DevGramLocale.text("Дополнительные права")), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 4, 18, 4, 8));
+        TextCheckCell backgroundCheck = new TextCheckCell(context, resourceProvider);
+        backgroundCheck.setTextAndValueAndCheck(DevGramLocale.text("Фон без проверки"),
+                DevGramLocale.text("Фото, видео и GIF можно публиковать без ручного одобрения. Остальные ограничения сохраняются."),
+                backgroundWithoutReview, true, false);
+        backgroundCheck.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(14), Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider)));
+        backgroundCheck.setOnClickListener(v -> {
+            backgroundWithoutReview = !backgroundWithoutReview;
+            backgroundCheck.setChecked(backgroundWithoutReview);
+        });
+        box.addView(backgroundCheck, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         scroll.addView(box, new FrameLayout.LayoutParams(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         root.addView(scroll, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
 
         LinearLayout footer = new LinearLayout(context);
+        footer.setOrientation(LinearLayout.VERTICAL);
         footer.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(10), AndroidUtilities.dp(12), AndroidUtilities.dp(12));
         footer.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider));
 
         TextView grantBtn = new TextView(context);
-        grantBtn.setText(DevGramBadges.badgeOf(dialogId) == null ? "Выдать значок" : "Сохранить изменения");
+        grantBtn.setText(existing ? DevGramLocale.text("Сохранить изменения") : DevGramLocale.text("Выдать значок"));
         grantBtn.setGravity(Gravity.CENTER);
         grantBtn.setTypeface(AndroidUtilities.bold());
         grantBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
@@ -143,11 +159,134 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
                 Theme.getColor(Theme.key_featuredStickers_addButtonPressed, resourceProvider)));
         grantBtn.setOnClickListener(v -> onGrant());
         footer.addView(grantBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 50));
+
+        if (existing) {
+            TextView revokeBtn = new TextView(context);
+            revokeBtn.setText(DevGramLocale.text("Снять значок"));
+            revokeBtn.setGravity(Gravity.CENTER);
+            revokeBtn.setTypeface(AndroidUtilities.bold());
+            revokeBtn.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+            revokeBtn.setTextColor(Theme.getColor(Theme.key_text_RedBold, resourceProvider));
+            revokeBtn.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(12), 0,
+                    Theme.multAlpha(Theme.getColor(Theme.key_text_RedBold, resourceProvider), 0.12f)));
+            revokeBtn.setOnClickListener(v -> confirmRevoke());
+            footer.addView(revokeBtn, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 42, 0, 6, 0, 0));
+        }
         root.addView(footer, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.BOTTOM));
 
         refresh();
 
         return fragmentView = root;
+    }
+
+    private void fillPresets() {
+        presets.clear();
+        String[] t = DevGramBadges.getReadyTexts();
+        if (dialogId > 0) {
+            presets.add(new Preset(DevGramLocale.text("Поддержавший"), DevGramLocale.text("Значок ✈️, функции для поддержавших"),
+                    DevGramBadges.EMOJI_SUPPORTER, t[1], DevGramBadges.ACCESS_SUPPORTER));
+            presets.add(new Preset(DevGramLocale.text("Команда проекта"), DevGramLocale.text("Значок ✅, все функции и меню разработчика"),
+                    DevGramBadges.EMOJI_TEAM, t[0], DevGramBadges.ACCESS_DEVELOPER | DevGramBadges.ACCESS_SUPPORTER));
+            presets.add(new Preset(DevGramLocale.text("Разработчик плагинов"), DevGramLocale.text("Значок 🧩, без доступа к функциям"),
+                    DevGramBadges.EMOJI_PLUGIN_DEV, t[4], 0));
+        } else {
+            presets.add(new Preset(DevGramLocale.text("Канал (верификация)"), DevGramLocale.text("Галочка ✅ у канала"),
+                    DevGramBadges.EMOJI_CHANNEL, t[2], 0));
+            presets.add(new Preset(DevGramLocale.text("Официальный ресурс"), DevGramLocale.text("Значок ✈️ официальных каналов DevGram"),
+                    DevGramBadges.EMOJI_OFFICIAL, t[3], 0));
+            presets.add(new Preset(DevGramLocale.text("Разработчик плагинов"), DevGramLocale.text("Значок 🧩 у канала с плагинами"),
+                    DevGramBadges.EMOJI_PLUGIN_DEV, t[4], 0));
+        }
+    }
+
+    private int selectedPreset() {
+        for (int i = 0; i < presets.size(); i++) {
+            Preset p = presets.get(i);
+            if (p.emojiId == selEmojiId && p.text.equals(selText) && (dialogId < 0 || p.access == selAccess)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private View createPresets(Context context) {
+        fillPresets();
+        if (DevGramBadges.badgeOf(dialogId) == null && !presets.isEmpty()) {
+            Preset p = presets.get(0);
+            selEmojiId = p.emojiId;
+            selText = p.text;
+            selAccess = p.access;
+        }
+        LinearLayout list = new LinearLayout(context);
+        list.setOrientation(LinearLayout.VERTICAL);
+        presetViews.clear();
+        for (int i = 0; i < presets.size(); i++) {
+            Preset p = presets.get(i);
+            LinearLayout row = new LinearLayout(context);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(AndroidUtilities.dp(14), AndroidUtilities.dp(12), AndroidUtilities.dp(14), AndroidUtilities.dp(12));
+            BackupImageView emoji = new BackupImageView(context);
+            emoji.setAnimatedEmojiDrawable(DevGramBadges.tinted(AnimatedEmojiDrawable.make(currentAccount, AnimatedEmojiDrawable.CACHE_TYPE_KEYBOARD, p.emojiId), Theme.getColor(Theme.key_chats_verifiedBackground, resourceProvider)));
+            row.addView(emoji, LayoutHelper.createLinear(30, 30));
+            LinearLayout texts = new LinearLayout(context);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            TextView title = new TextView(context);
+            title.setText(p.title);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
+            title.setTypeface(AndroidUtilities.bold());
+            title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider));
+            texts.addView(title);
+            TextView sub = new TextView(context);
+            sub.setText(p.subtitle);
+            sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
+            sub.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourceProvider));
+            texts.addView(sub, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, LayoutHelper.WRAP_CONTENT, 0, 2, 0, 0));
+            row.addView(texts, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 12, 0, 8, 0));
+            android.widget.ImageView check = new android.widget.ImageView(context);
+            check.setImageResource(R.drawable.msg_text_check);
+            check.setColorFilter(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText, resourceProvider));
+            check.setTag("check");
+            row.addView(check, LayoutHelper.createLinear(24, 24));
+            row.setOnClickListener(v -> {
+                selEmojiId = p.emojiId;
+                selText = p.text;
+                selAccess = p.access;
+                refresh();
+            });
+            presetViews.add(row);
+            list.addView(row, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, i == 0 ? 0 : 8, 0, 0));
+        }
+        return list;
+    }
+
+    // Свёрнутый блок: любой эмодзи, своя подпись, доступ к функциям
+    private View createFineTuning(Context context) {
+        LinearLayout card = new LinearLayout(context);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(AndroidUtilities.dp(14), AndroidUtilities.dp(14), AndroidUtilities.dp(14), AndroidUtilities.dp(14));
+        TextView title = new TextView(context);
+        title.setText(DevGramLocale.text("Тонкая настройка"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        title.setTypeface(AndroidUtilities.bold());
+        title.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider));
+        card.addView(title);
+
+        LinearLayout content = new LinearLayout(context);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.addView(header(context, DevGramLocale.text("Значок")), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 8));
+        content.addView(createEmojiChoices(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        content.addView(header(context, DevGramLocale.text("Подпись")), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 8));
+        content.addView(createTextChoices(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        if (dialogId > 0) {
+            content.addView(header(context, DevGramLocale.text("Доступ к функциям")), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 16, 0, 8));
+            content.addView(createAccessChoices(context), LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        }
+        // клики по чипам внутри не должны сворачивать карточку
+        content.setClickable(true);
+        card.addView(content, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        org.telegram.ui.Components.DevGramPluginInfoViews.makeCollapsible(card, selectedPreset() < 0);
+        card.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(16), Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider)));
+        return card;
     }
 
     private TextView header(Context context, String text) {
@@ -191,7 +330,7 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
             name = ((TLRPC.Chat) peer).title;
             username = ChatObject.getPublicUsername((TLRPC.Chat) peer);
         } else {
-            name = dialogId > 0 ? "Пользователь" : "Чат или канал";
+            name = dialogId > 0 ? DevGramLocale.text("Пользователь") : DevGramLocale.text("Чат или канал");
         }
 
         BackupImageView avatar = new BackupImageView(context);
@@ -216,7 +355,7 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         texts.addView(title, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
         TextView sub = new TextView(context);
         sub.setText((username == null || username.isEmpty() ? "" : "@" + username + "  ·  ")
-                + (dialogId > 0 ? "Пользователь" : "Чат") + "  ·  ID " + shownId(dialogId));
+                + (dialogId > 0 ? DevGramLocale.text("Пользователь") : DevGramLocale.text("Чат")) + "  ·  ID " + shownId(dialogId));
         sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
         sub.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourceProvider));
         texts.addView(sub, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 3, 0, 0));
@@ -231,14 +370,14 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         row.setPadding(0, 0, AndroidUtilities.dp(4), 0);
         for (int i = 0; i < DevGramBadges.READY_EMOJI.length; i++) {
             final int index = i;
-            emojiOptions[i] = choice(context, DevGramBadges.READY_EMOJI_LABELS[i]);
+            emojiOptions[i] = choice(context, DevGramBadges.getReadyEmojiLabels()[i]);
             emojiOptions[i].setOnClickListener(v -> {
                 selEmojiId = DevGramBadges.READY_EMOJI[index];
                 refresh();
             });
             row.addView(emojiOptions[i], LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 40, i == 0 ? 0 : 8, 0, 0, 0));
         }
-        emojiRow = choice(context, "＋ Свой эмодзи");
+        emojiRow = choice(context, DevGramLocale.text("＋ Свой эмодзи"));
         emojiRow.setOnClickListener(v -> openEmojiPicker());
         emojiOptions[DevGramBadges.READY_EMOJI.length] = emojiRow;
         row.addView(emojiRow, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 40, 8, 0, 0, 0));
@@ -251,18 +390,18 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         scroll.setHorizontalScrollBarEnabled(false);
         LinearLayout row = new LinearLayout(context);
         row.setPadding(0, 0, AndroidUtilities.dp(4), 0);
-        for (int i = 0; i < DevGramBadges.READY_TEXTS.length; i++) {
+        for (int i = 0; i < DevGramBadges.getReadyTexts().length; i++) {
             final int index = i;
-            textOptions[i] = choice(context, DevGramBadges.READY_TEXT_LABELS[i]);
+            textOptions[i] = choice(context, DevGramBadges.getReadyTextLabels()[i]);
             textOptions[i].setOnClickListener(v -> {
-                selText = DevGramBadges.READY_TEXTS[index];
+                selText = DevGramBadges.getReadyTexts()[index];
                 refresh();
             });
             row.addView(textOptions[i], LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 40, i == 0 ? 0 : 8, 0, 0, 0));
         }
-        textRow = choice(context, "＋ Своя подпись");
+        textRow = choice(context, DevGramLocale.text("＋ Своя подпись"));
         textRow.setOnClickListener(v -> askCustomText());
-        textOptions[DevGramBadges.READY_TEXTS.length] = textRow;
+        textOptions[DevGramBadges.getReadyTexts().length] = textRow;
         row.addView(textRow, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 40, 8, 0, 0, 0));
         scroll.addView(row);
         return scroll;
@@ -270,14 +409,14 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
 
     private View createAccessChoices(Context context) {
         LinearLayout row = new LinearLayout(context);
-        accessOptions[0] = choice(context, "Поддержавший");
+        accessOptions[0] = choice(context, DevGramLocale.text("Поддержавший"));
         accessOptions[0].setOnClickListener(v -> {
             selAccess ^= DevGramBadges.ACCESS_SUPPORTER;
             refresh();
         });
         row.addView(accessOptions[0], LayoutHelper.createLinear(0, 40, 1f));
 
-        accessOptions[1] = choice(context, "Разработчик");
+        accessOptions[1] = choice(context, DevGramLocale.text("Разработчик"));
         accessOptions[1].setOnClickListener(v -> {
             selAccess ^= DevGramBadges.ACCESS_DEVELOPER;
             if ((selAccess & DevGramBadges.ACCESS_DEVELOPER) != 0) {
@@ -289,29 +428,38 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         return row;
     }
 
+    // Как увидят другие: значок слева от ника и плашка по нажатию на него
     private View createPreviewCard(Context context) {
         LinearLayout card = new LinearLayout(context);
-        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(14), AndroidUtilities.dp(16), AndroidUtilities.dp(14));
         card.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(16),
                 Theme.getColor(Theme.key_windowBackgroundWhite, resourceProvider)));
-        badgePreview = new BackupImageView(context);
-        badgePreview.setRoundRadius(AndroidUtilities.dp(22));
-        badgePreview.setBackground(Theme.createCircleDrawable(AndroidUtilities.dp(44),
-                Theme.multAlpha(Theme.getColor(Theme.key_windowBackgroundWhiteBlueText, resourceProvider), 0.12f)));
-        card.addView(badgePreview, LayoutHelper.createLinear(44, 44));
-        LinearLayout texts = new LinearLayout(context);
-        texts.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout nameRow = new LinearLayout(context);
+        nameRow.setGravity(Gravity.CENTER_VERTICAL);
+        nameBadge = new BackupImageView(context);
+        nameRow.addView(nameBadge, LayoutHelper.createLinear(20, 20, 0, 0, 6, 0));
         previewTitle = new TextView(context);
-        previewTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+        previewTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
         previewTitle.setTypeface(AndroidUtilities.bold());
+        previewTitle.setSingleLine(true);
+        previewTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         previewTitle.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText, resourceProvider));
-        texts.addView(previewTitle, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+        nameRow.addView(previewTitle, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
+        card.addView(nameRow);
+
+        LinearLayout bulletin = new LinearLayout(context);
+        bulletin.setGravity(Gravity.CENTER_VERTICAL);
+        bulletin.setPadding(AndroidUtilities.dp(12), AndroidUtilities.dp(10), AndroidUtilities.dp(12), AndroidUtilities.dp(10));
+        bulletin.setBackground(Theme.createRoundRectDrawable(AndroidUtilities.dp(10), Theme.getColor(Theme.key_undo_background, resourceProvider)));
+        badgePreview = new BackupImageView(context);
+        bulletin.addView(badgePreview, LayoutHelper.createLinear(28, 28));
         previewText = new TextView(context);
-        previewText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13);
-        previewText.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText, resourceProvider));
-        texts.addView(previewText, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 3, 0, 0));
-        card.addView(texts, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 12, 0, 0, 0));
+        previewText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        previewText.setTextColor(Theme.getColor(Theme.key_undo_infoColor, resourceProvider));
+        bulletin.addView(previewText, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f, 12, 0, 0, 0));
+        card.addView(bulletin, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, 0, 12, 0, 0));
         return card;
     }
 
@@ -329,23 +477,39 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         updateChoice(emojiOptions[DevGramBadges.READY_EMOJI.length], !readyEmoji,
                 selectedBg, normalBg, selectedText, normalText);
         boolean readyText = false;
-        for (int i = 0; i < DevGramBadges.READY_TEXTS.length; i++) {
-            boolean selected = DevGramBadges.READY_TEXTS[i].equals(selText);
+        for (int i = 0; i < DevGramBadges.getReadyTexts().length; i++) {
+            boolean selected = DevGramBadges.getReadyTexts()[i].equals(selText);
             readyText |= selected;
             updateChoice(textOptions[i], selected, selectedBg, normalBg, selectedText, normalText);
         }
-        updateChoice(textOptions[DevGramBadges.READY_TEXTS.length], !readyText,
+        updateChoice(textOptions[DevGramBadges.getReadyTexts().length], !readyText,
                 selectedBg, normalBg, selectedText, normalText);
         updateChoice(accessOptions[0], (selAccess & DevGramBadges.ACCESS_SUPPORTER) != 0,
                 selectedBg, normalBg, selectedText, normalText);
         updateChoice(accessOptions[1], (selAccess & DevGramBadges.ACCESS_DEVELOPER) != 0,
                 selectedBg, normalBg, selectedText, normalText);
-        if (badgePreview != null) {
-            badgePreview.setAnimatedEmojiDrawable(AnimatedEmojiDrawable.make(
-                    currentAccount, AnimatedEmojiDrawable.CACHE_TYPE_ALERT_PREVIEW, selEmojiId));
+        int preset = selectedPreset();
+        for (int i = 0; i < presetViews.size(); i++) {
+            View row = presetViews.get(i);
+            boolean selected = i == preset;
+            row.setBackground(Theme.createSimpleSelectorRoundRectDrawable(AndroidUtilities.dp(16),
+                    selected ? selectedBg : normalBg, Theme.getColor(Theme.key_listSelector, resourceProvider)));
+            View check = row.findViewWithTag("check");
+            if (check != null) check.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
+        }
+        if (selEmojiId != shownEmojiId) {
+            shownEmojiId = selEmojiId;
+            if (badgePreview != null) {
+                badgePreview.setAnimatedEmojiDrawable(DevGramBadges.tinted(AnimatedEmojiDrawable.make(
+                        currentAccount, AnimatedEmojiDrawable.CACHE_TYPE_KEYBOARD, selEmojiId), Theme.getColor(Theme.key_chats_verifiedBackground, resourceProvider)));
+            }
+            if (nameBadge != null) {
+                nameBadge.setAnimatedEmojiDrawable(DevGramBadges.tinted(AnimatedEmojiDrawable.make(
+                        currentAccount, AnimatedEmojiDrawable.CACHE_TYPE_KEYBOARD, selEmojiId), Theme.getColor(Theme.key_chats_verifiedBackground, resourceProvider)));
+            }
         }
         String name = peerDisplayName();
-        if (previewTitle != null) previewTitle.setText(name + "  ·  " + emojiLabel(selEmojiId));
+        if (previewTitle != null) previewTitle.setText(name);
         if (previewText != null) previewText.setText(selText.replace("{name}", name));
     }
 
@@ -362,31 +526,11 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         if (dialogId > 0) {
             TLRPC.User user = getMessagesController().getUser(dialogId);
             if (user != null) return UserObject.getUserName(user);
-            return "Пользователь " + shownId(dialogId);
+            return DevGramLocale.text("Пользователь ") + shownId(dialogId);
         }
         TLRPC.Chat chat = getMessagesController().getChat(-dialogId);
         if (chat != null && chat.title != null) return chat.title;
-        return "Чат " + shownId(dialogId);
-    }
-
-    // Выбор значка: готовые ИЛИ пикер эмодзи (как в чате)
-    private void chooseEmoji() {
-        String[] labels = DevGramBadges.READY_EMOJI_LABELS;
-        String[] items = new String[labels.length + 1];
-        System.arraycopy(labels, 0, items, 0, labels.length);
-        items[labels.length] = "Выбрать эмодзи…";
-        AlertDialog.Builder b = new AlertDialog.Builder(getParentActivity());
-        b.setTitle("Значок");
-        b.setItems(items, (d, which) -> {
-            if (which < DevGramBadges.READY_EMOJI.length) {
-                selEmojiId = DevGramBadges.READY_EMOJI[which];
-                refresh();
-            } else {
-                openEmojiPicker();
-            }
-        });
-        b.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
-        showDialog(b.create());
+        return DevGramLocale.text("Чат ") + shownId(dialogId);
     }
 
     // Тот же пикер кастом-эмодзи, что статусы в чате: даёт document_id.
@@ -420,29 +564,9 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         pickerPopup.dimBehind();
     }
 
-    // Выбор подписи: готовые ИЛИ своя
-    private void chooseText() {
-        String[] labels = DevGramBadges.READY_TEXT_LABELS;
-        String[] items = new String[labels.length + 1];
-        System.arraycopy(labels, 0, items, 0, labels.length);
-        items[labels.length] = "Своя подпись…";
-        AlertDialog.Builder b = new AlertDialog.Builder(getParentActivity());
-        b.setTitle("Подпись");
-        b.setItems(items, (d, which) -> {
-            if (which < DevGramBadges.READY_TEXTS.length) {
-                selText = DevGramBadges.READY_TEXTS[which];
-                refresh();
-            } else {
-                askCustomText();
-            }
-        });
-        b.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
-        showDialog(b.create());
-    }
-
     private void askCustomText() {
         Context context = getParentActivity();
-        EditTextBoldCursor et = makeInput(context, "Текст подписи ({name} = имя)",
+        EditTextBoldCursor et = makeInput(context, DevGramLocale.text("Текст подписи ({name} = имя)"),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         et.setText(selText);
 
@@ -451,80 +575,58 @@ public class DevGramBadgeGrantActivity extends BaseFragment {
         container.addView(et, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         AlertDialog.Builder b = new AlertDialog.Builder(context);
-        b.setTitle("Своя подпись");
+        b.setTitle(DevGramLocale.text("Своя подпись"));
         b.setView(container);
-        b.setPositiveButton(LocaleController.getString(R.string.Done), (d, w) -> {
+        b.setPositiveButton(DevGramLocale.getString(R.string.Done), (d, w) -> {
             String t = et.getText().toString().trim();
             if (!t.isEmpty()) {
                 selText = t;
                 refresh();
             }
         });
-        b.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
+        b.setNegativeButton(DevGramLocale.getString(R.string.Cancel), null);
         showDialog(b.create());
         et.requestFocus();
         AndroidUtilities.showKeyboard(et);
     }
 
     private void onGrant() {
-        ensureAdminSignedIn(() -> {
-            DevGramBadges.grantBadge(dialogId, selEmojiId, selText, selAccess);
+        DevGramBadgesActivity.ensureAdminSignedIn(this, () -> {
+            boolean existed = DevGramBadges.badgeOf(dialogId) != null;
+            DevGramBadges.grantBadge(dialogId, selEmojiId, selText, selAccess, backgroundWithoutReview);
             NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.reloadInterface);
+            showDoneBulletin(existed ? DevGramLocale.text("Значок обновлён") : DevGramLocale.text("Значок выдан: ") + peerDisplayName());
             finishFragment();
         });
     }
 
-    // --- вход команды (нужен для записи в облако) ---
-    private void ensureAdminSignedIn(Runnable onReady) {
-        if (DevGramBadges.isSignedIn()) {
-            onReady.run();
-            return;
+    private void confirmRevoke() {
+        AlertDialog.Builder b = new AlertDialog.Builder(getParentActivity(), resourceProvider);
+        b.setTitle(DevGramLocale.text("Снять значок?"));
+        b.setMessage(DevGramLocale.text("Значок пропадёт у ") + peerDisplayName() + DevGramLocale.text(" у всех пользователей DevGram."));
+        b.setPositiveButton(DevGramLocale.text("Снять"), (d, w) -> DevGramBadgesActivity.ensureAdminSignedIn(this, () -> {
+            DevGramBadges.revoke(dialogId);
+            NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.reloadInterface);
+            showDoneBulletin(DevGramLocale.text("Значок снят"));
+            finishFragment();
+        }));
+        b.setNegativeButton(DevGramLocale.getString(R.string.Cancel), null);
+        AlertDialog dialog = b.create();
+        showDialog(dialog);
+        TextView button = (TextView) dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE);
+        if (button != null) button.setTextColor(Theme.getColor(Theme.key_text_RedBold, resourceProvider));
+    }
+
+    // плашка на предыдущем экране — этот сейчас закроется
+    private void showDoneBulletin(String text) {
+        BaseFragment prev = getParentLayout() != null && getParentLayout().getFragmentStack().size() >= 2
+                ? getParentLayout().getFragmentStack().get(getParentLayout().getFragmentStack().size() - 2) : null;
+        if (prev != null) {
+            AndroidUtilities.runOnUIThread(() -> BulletinFactory.of(prev).createSimpleBulletin(R.raw.contact_check, text).show(), 300);
         }
-        Context context = getParentActivity();
-        EditTextBoldCursor emailEt = makeInput(context, "Email команды", InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS | InputType.TYPE_CLASS_TEXT);
-        EditTextBoldCursor passEt = makeInput(context, "Пароль", InputType.TYPE_TEXT_VARIATION_PASSWORD | InputType.TYPE_CLASS_TEXT);
-        passEt.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
-
-        LinearLayout boxx = new LinearLayout(context);
-        boxx.setOrientation(LinearLayout.VERTICAL);
-        boxx.setPadding(AndroidUtilities.dp(24), AndroidUtilities.dp(4), AndroidUtilities.dp(24), 0);
-        boxx.addView(emailEt, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 44));
-        boxx.addView(passEt, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 44, 0f, 12f, 0f, 0f));
-
-        AlertDialog.Builder b = new AlertDialog.Builder(context);
-        b.setTitle("Вход команды DevGram");
-        b.setView(boxx);
-        b.setPositiveButton("Войти", (d, w) -> {
-            String email = emailEt.getText().toString().trim();
-            String pass = passEt.getText().toString();
-            if (email.isEmpty() || pass.isEmpty()) {
-                return;
-            }
-            DevGramBadges.signIn(email, pass, (ok, err) -> {
-                if (ok) {
-                    onReady.run();
-                } else {
-                    Toast.makeText(getParentActivity(), "Не удалось войти: " + err, Toast.LENGTH_LONG).show();
-                }
-            });
-        });
-        b.setNegativeButton(LocaleController.getString(R.string.Cancel), null);
-        showDialog(b.create());
-        emailEt.requestFocus();
-        AndroidUtilities.showKeyboard(emailEt);
     }
 
     private EditTextBoldCursor makeInput(Context context, String hint, int inputType) {
-        EditTextBoldCursor et = new EditTextBoldCursor(context);
-        et.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18);
-        et.setTextColor(Theme.getColor(Theme.key_dialogTextBlack, resourceProvider));
-        et.setInputType(inputType);
-        et.setHint(hint);
-        et.setHintTextColor(Theme.getColor(Theme.key_groupcreate_hintText, resourceProvider));
-        et.setCursorColor(Theme.getColor(Theme.key_dialogTextBlack, resourceProvider));
-        et.setCursorSize(AndroidUtilities.dp(20));
-        et.setCursorWidth(1.5f);
-        et.setBackgroundDrawable(Theme.createEditTextDrawable(context, true));
-        return et;
+        return DevGramBadgesActivity.makeInput(this, context, hint, inputType);
     }
 }

@@ -1,5 +1,6 @@
 package org.telegram.messenger;
 
+import android.os.SystemClock;
 import android.text.TextUtils;
 
 import org.json.JSONArray;
@@ -14,17 +15,25 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
 
 /** Translation providers used by the General settings, matching exteraGram. */
 public final class DevGramTranslator {
     public interface Callback {
         void run(TLRPC.TL_textWithEntities result, Throwable error);
+    }
+
+    public interface BatchCallback {
+        void run(ArrayList<TLRPC.TL_textWithEntities> result, Throwable error);
     }
 
     private static final Set<String> YANDEX_LANGUAGES = new HashSet<>(Arrays.asList(
@@ -42,6 +51,11 @@ public final class DevGramTranslator {
             "uk", "zh"
     ));
     private static final String YANDEX_UUID = UUID.randomUUID().toString().replace("-", "");
+    private static final ExecutorService TRANSLATION_EXECUTOR = Executors.newFixedThreadPool(3, runnable -> {
+        Thread thread = new Thread(runnable, "DevGramTranslator");
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        return thread;
+    });
 
     private DevGramTranslator() {}
 
@@ -68,29 +82,142 @@ public final class DevGramTranslator {
         final String source = TextUtils.isEmpty(fromLanguage) || TranslateController.UNKNOWN_LANGUAGE.equals(fromLanguage)
                 ? "auto" : normalize(fromLanguage);
         final String target = normalize(toLanguage);
-        final int configuredProvider = DevGramGeneralConfig.getTranslationProvider();
-        final int provider = isTargetSupported(target) ? configuredProvider : 1;
-        Utilities.globalQueue.postRunnable(() -> {
+        final int provider = resolvedProvider(target);
+        TRANSLATION_EXECUTOR.execute(() -> {
             try {
-                String translated;
-                if (provider == 2) {
-                    translated = translateYandex(text, target);
-                } else if (provider == 3) {
-                    translated = translateDeepL(text, source, target);
-                } else {
-                    translated = translateGoogle(text, source, target);
-                }
-                if (TextUtils.isEmpty(translated)) {
-                    throw new IllegalStateException("Empty translation response");
-                }
-                TLRPC.TL_textWithEntities result = new TLRPC.TL_textWithEntities();
-                result.text = translated;
+                TLRPC.TL_textWithEntities input = new TLRPC.TL_textWithEntities();
+                input.text = text;
+                TLRPC.TL_textWithEntities result = translateBlocking(input, source, target, provider);
                 AndroidUtilities.runOnUIThread(() -> callback.run(result, null));
             } catch (Throwable error) {
                 FileLog.e(error);
                 AndroidUtilities.runOnUIThread(() -> callback.run(null, error));
             }
         });
+    }
+
+    /** Translates a grouped chat request without using Telegram's Premium-only API. */
+    public static void translateBatch(List<TLRPC.TL_textWithEntities> texts, String fromLanguage,
+                                      String toLanguage, BatchCallback callback) {
+        if (callback == null) {
+            return;
+        }
+        final ArrayList<TLRPC.TL_textWithEntities> sourceTexts = texts == null
+                ? new ArrayList<>() : new ArrayList<>(texts);
+        final String source = TextUtils.isEmpty(fromLanguage) || TranslateController.UNKNOWN_LANGUAGE.equals(fromLanguage)
+                ? "auto" : normalize(fromLanguage);
+        final String target = normalize(toLanguage);
+        final int provider = resolvedProvider(target);
+        TRANSLATION_EXECUTOR.execute(() -> {
+            try {
+                ArrayList<TLRPC.TL_textWithEntities> result = new ArrayList<>(sourceTexts.size());
+                for (TLRPC.TL_textWithEntities text : sourceTexts) {
+                    TLRPC.TL_textWithEntities input = text;
+                    if (input == null) {
+                        input = new TLRPC.TL_textWithEntities();
+                        input.text = "";
+                    }
+                    result.add(translateBlocking(input, source, target, provider));
+                }
+                AndroidUtilities.runOnUIThread(() -> callback.run(result, null));
+            } catch (Throwable error) {
+                FileLog.e(error);
+                AndroidUtilities.runOnUIThread(() -> callback.run(null, error));
+            }
+        });
+    }
+
+    private static int resolvedProvider(String target) {
+        int configuredProvider = DevGramGeneralConfig.getTranslationProvider();
+        return isTargetSupported(target) ? configuredProvider : 1;
+    }
+
+    /** Перевод с entities: разметка передаётся сервису в виде HTML (Google, Яндекс, Microsoft, DeepL). */
+    public static void translate(TLRPC.TL_textWithEntities text, String fromLanguage, String toLanguage, Callback callback) {
+        if (callback == null) {
+            return;
+        }
+        final String source = TextUtils.isEmpty(fromLanguage) || TranslateController.UNKNOWN_LANGUAGE.equals(fromLanguage)
+                ? "auto" : normalize(fromLanguage);
+        final String target = normalize(toLanguage);
+        final int provider = resolvedProvider(target);
+        TRANSLATION_EXECUTOR.execute(() -> {
+            try {
+                TLRPC.TL_textWithEntities result = translateBlocking(text, source, target, provider);
+                AndroidUtilities.runOnUIThread(() -> callback.run(result, null));
+            } catch (Throwable error) {
+                FileLog.e(error);
+                AndroidUtilities.runOnUIThread(() -> callback.run(null, error));
+            }
+        });
+    }
+
+    private static TLRPC.TL_textWithEntities translateBlocking(TLRPC.TL_textWithEntities input, String source,
+                                                                String target, int provider) throws Exception {
+        if (provider != 3) {
+            return translateWith(input, source, target, provider);
+        }
+        if (SystemClock.elapsedRealtime() < deepLBlockedUntil) {
+            return translateWith(input, source, target, 1);
+        }
+        try {
+            return translateWith(input, source, target, 3);
+        } catch (Exception e) {
+            // у бесплатного входа DeepL жёсткий лимит (HTTP 429) — чтобы перевод не падал, переводим через Google,
+            // а после лимита минуту сразу идём в Google, не дёргая DeepL на каждом сообщении
+            FileLog.e(e);
+            if (isRateLimited(e)) {
+                deepLBlockedUntil = SystemClock.elapsedRealtime() + 60_000;
+            }
+            return translateWith(input, source, target, 1);
+        }
+    }
+
+    private static volatile long deepLBlockedUntil;
+
+    private static boolean isRateLimited(Throwable e) {
+        String message = e.getMessage();
+        return message != null && message.startsWith("HTTP 429");
+    }
+
+    private static TLRPC.TL_textWithEntities translateWith(TLRPC.TL_textWithEntities input, String source,
+                                                           String target, int provider) throws Exception {
+        if (DevGramTranslationMarkup.hasFormatting(input)) {
+            try {
+                String html = DevGramTranslationMarkup.toHtml(input);
+                // DeepL переносит HTML-теги в перевод как есть, поэтому разметка идёт тем же путём
+                String translatedHtml = provider == 2 ? translateYandex(html, target, true)
+                        : provider == 4 ? translateMicrosoft(html, source, target, true)
+                        : provider == 3 ? translateDeepL(html, source, target)
+                        : translateGoogleHtml(html, source, target);
+                TLRPC.TL_textWithEntities formatted = TextUtils.isEmpty(translatedHtml) ? null : DevGramTranslationMarkup.fromHtml(translatedHtml, input);
+                if (formatted != null && !TextUtils.isEmpty(formatted.text)) {
+                    return formatted;
+                }
+            } catch (Exception e) {
+                if (isRateLimited(e)) {
+                    throw e;
+                }
+                FileLog.e(e);
+            }
+        }
+        String text = input.text == null ? "" : input.text;
+        String translated;
+        if (provider == 2) {
+            translated = translateYandex(text, target, false);
+        } else if (provider == 4) {
+            translated = translateMicrosoft(text, source, target, false);
+        } else if (provider == 3) {
+            translated = translateDeepL(text, source, target);
+        } else {
+            translated = translateGoogle(text, source, target);
+        }
+        if (TextUtils.isEmpty(translated)) {
+            throw new IllegalStateException("Empty translation response");
+        }
+        TLRPC.TL_textWithEntities result = new TLRPC.TL_textWithEntities();
+        result.text = translated;
+        return result;
     }
 
     private static String translateGoogle(String text, String from, String to) throws Exception {
@@ -114,8 +241,69 @@ public final class DevGramTranslator {
         return result.toString();
     }
 
-    private static String translateYandex(String text, String to) throws Exception {
-        String body = "lang=" + URLEncoder.encode(to, "UTF-8")
+    private static String translateMicrosoft(String text, String from, String to, boolean html) throws Exception {
+        String path = "api.cognitive.microsofttranslator.com/translate?api-version=3.0&from="
+                + ("auto".equalsIgnoreCase(from) ? "" : from) + "&to=" + to + "&textType=" + (html ? "html" : "plain");
+        String body = new JSONArray().put(new JSONObject().put("Text", text == null ? "" : text)).toString();
+        HttpURLConnection connection = (HttpURLConnection) new URL("https://" + path).openConnection();
+        try {
+            connection.setConnectTimeout(15_000);
+            connection.setReadTimeout(30_000);
+            connection.setRequestMethod("POST");
+            connection.setRequestProperty("User-Agent", "okhttp/4.5.0");
+            connection.setRequestProperty("X-Mt-Signature", microsoftSignature(path));
+            connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            connection.setDoOutput(true);
+            try (OutputStream output = connection.getOutputStream()) {
+                output.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+            int code = connection.getResponseCode();
+            InputStream stream = code >= 200 && code < 300 ? connection.getInputStream() : connection.getErrorStream();
+            StringBuilder response = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        response.append(line);
+                    }
+                }
+            }
+            if (code < 200 || code >= 300 || !response.toString().startsWith("[")) {
+                throw new IllegalStateException("Microsoft HTTP " + code + ": " + response);
+            }
+            return new JSONArray(response.toString()).getJSONObject(0).getJSONArray("translations").getJSONObject(0).optString("text");
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    /** Подпись запроса, как у приложения Microsoft Translator. */
+    private static String microsoftSignature(String path) throws Exception {
+        String guid = UUID.randomUUID().toString().replace("-", "");
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss", Locale.US);
+        format.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+        String date = format.format(new java.util.Date()).toLowerCase(Locale.US) + "GMT";
+        String data = ("MSTranslatorAndroidApp" + URLEncoder.encode(path, "UTF-8") + date + guid).toLowerCase(Locale.US);
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(android.util.Base64.decode("oik6PdDdMnOXemTbwvMn9de/h9lFnfBaCWbGMMZqqoSaQaqUOqjVGm5NqsmjcBI1x+sS9ugjB55HEJWRiFXYFw", 0), "HmacSHA256"));
+        return "MSTranslatorAndroidApp::" + android.util.Base64.encodeToString(mac.doFinal(data.getBytes(StandardCharsets.UTF_8)), android.util.Base64.NO_WRAP) + "::" + date + "::" + guid;
+    }
+
+    private static String translateGoogleHtml(String html, String from, String to) throws Exception {
+        String url = "https://translate.googleapis.com/translate_a/t?client=gtx&dt=t&format=html&ie=UTF-8&oe=UTF-8"
+                + "&sl=" + URLEncoder.encode(TextUtils.isEmpty(from) ? "auto" : from, "UTF-8")
+                + "&tl=" + URLEncoder.encode(to, "UTF-8");
+        String response = request("POST", url, "q=" + URLEncoder.encode(html, "UTF-8"), "application/x-www-form-urlencoded",
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36");
+        Object parsed = new org.json.JSONTokener(response).nextValue();
+        while (parsed instanceof JSONArray && ((JSONArray) parsed).length() > 0) {
+            parsed = ((JSONArray) parsed).get(0);
+        }
+        return parsed instanceof String ? (String) parsed : null;
+    }
+
+    private static String translateYandex(String text, String to, boolean html) throws Exception {
+        String body = "lang=" + URLEncoder.encode(to, "UTF-8") + (html ? "&format=html" : "")
                 + "&text=" + URLEncoder.encode(text == null ? "" : text, "UTF-8");
         JSONObject json = new JSONObject(request("POST",
                 "https://translate.yandex.net/api/v1/tr.json/translate?&srv=android&id=" + YANDEX_UUID + "-0-0",

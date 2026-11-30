@@ -21,6 +21,7 @@ import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -30,6 +31,8 @@ import android.graphics.PorterDuffColorFilter;
 import android.graphics.Rect;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.VectorDrawable;
 import android.text.SpannableString;
 import android.text.TextPaint;
@@ -62,6 +65,7 @@ import org.telegram.ui.Components.AnimatedEmojiDrawable;
 import org.telegram.ui.Components.BackupImageView;
 import org.telegram.ui.Components.ChatAvatarContainer;
 import org.telegram.ui.Components.CubicBezierInterpolator;
+import org.telegram.ui.Components.CounterView;
 import org.telegram.ui.Components.EllipsizeSpanAnimator;
 import org.telegram.ui.Components.FireworksEffect;
 import org.telegram.ui.Components.LayoutHelper;
@@ -71,6 +75,7 @@ import org.telegram.ui.Components.SnowflakesEffect;
 import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory;
 import org.telegram.ui.Components.blur3.drawable.BlurredBackgroundDrawable;
 import org.telegram.ui.Components.blur3.drawable.color.BlurredBackgroundColorProvider;
+import org.telegram.ui.MainTabsLayout;
 
 import java.util.ArrayList;
 
@@ -78,7 +83,7 @@ import me.vkryl.android.animator.BoolAnimator;
 import me.vkryl.android.animator.FactorAnimator;
 import me.vkryl.android.animator.ReplaceAnimator;
 
-public class ActionBar extends FrameLayout implements FactorAnimator.Target, Theme.Colorable {
+public class ActionBar extends FrameLayout implements FactorAnimator.Target, Theme.Colorable, NotificationCenter.NotificationCenterDelegate {
 
     public static class ActionBarMenuOnItemClick {
         public void onItemClick(int id) {
@@ -91,11 +96,11 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     }
 
     private BlurredBackgroundDrawable glassDrawable;
-    private Drawable glassDrawableBack;
-    private Drawable glassDrawableMenu;
-    private boolean glassAvatarSquare;
+    private BlurredBackgroundDrawable glassDrawableBack;
+    private BlurredBackgroundDrawable glassDrawableMenu;
+    private int glassAvatarCorners = AndroidUtilities.AVATAR_CORNERS_ROUND;
     private INavigationLayout.BackButtonState backButtonState = INavigationLayout.BackButtonState.BACK;
-    public ImageView backButtonImageView;
+    public UnreadImageView backButtonImageView;
     private BackupImageView avatarSearchImageView;
     private Drawable backButtonDrawable;
     private final SimpleTextView[] titleTextView = new SimpleTextView[2];
@@ -135,6 +140,7 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     private boolean allowOverlayTitle;
     private CharSequence lastTitle;
     private Drawable lastRightDrawable;
+    private int ghostStatusObservedAccount = -1;
     private OnClickListener rightDrawableOnClickListener;
     private CharSequence lastOverlayTitle;
     private Object[] overlayTitleToSet = new Object[3];
@@ -199,6 +205,33 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     private boolean glassOnlyBack;
     private boolean glassModeIsForum;
     private boolean drawGlassMiddlePill = true;
+    private int glassPadding = dp(6);
+    private int glassTitleTextSize = 17;
+    // DevGram: в режиме «Старый» (без блюра/liquid glass) три отдельных
+    // скруглённых «пилюли» (под стрелкой, аватаркой+тайтлом, меню) рисуются
+    // одной сплошной прямой линией на всю ширину шапки — как в AyuGram.
+    private boolean glassFlatDivider;
+    private final Paint glassFlatDividerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    public void setGlassFlatDivider(boolean flat) {
+        if (glassFlatDivider != flat) {
+            glassFlatDivider = flat;
+            invalidate();
+        }
+    }
+
+    // DevGram: в iOS-режиме аватарка чата рисуется поверх кнопки «⋮» (сама кнопка и её
+    // меню остаются рабочими под капотом, см. ChatActivity — там же вызывается этот сеттер).
+    // Стеклянная «пилюля»-фон этой кнопки (glassDrawableMenu) заметно шире аватарки
+    // (~58dp против 42dp), поэтому без этого флага из-под аватарки торчал несимметричный
+    // белый ободок чужого фона — выглядело как «аватарка стоит неровно».
+    private boolean hideGlassMenuPill;
+    public void setHideGlassMenuPill(boolean hide) {
+        if (hideGlassMenuPill != hide) {
+            hideGlassMenuPill = hide;
+            invalidate();
+        }
+    }
 
     private ChatAvatarContainer chatAvatarContainer;
 
@@ -228,6 +261,37 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         invalidate();
     }
 
+    // Центр круглого фона находится в glassPadding + 23dp. Центр штатной 54dp-кнопки —
+    // 27dp, поэтому двигаем стрелку на базовые 2dp и на разницу увеличенного padding.
+    private int glassBackTranslationX() {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) return dp(16);
+        return dp(2) + glassPadding - dp(6);
+    }
+
+    // Зеркальная компенсация справа удерживает меню в центре круглого фона при любом padding.
+    private int glassMenuTranslationX() {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) return -dp(16);
+        return -dp(10) - (glassPadding - dp(6));
+    }
+
+    public void setGlassPadding(int padding) {
+        glassPadding = padding;
+        if (glassMode && backButtonImageView != null) {
+            backButtonImageView.setTranslationX(glassBackTranslationX());
+        }
+        if (glassMode && menu != null) menu.setTranslationX(glassMenuTranslationX());
+        if (glassMode && actionMode != null) actionMode.setTranslationX(glassMenuTranslationX());
+        if (glassDrawable != null) glassDrawable.setPadding(padding);
+        if (glassDrawableBack != null) glassDrawableBack.setPadding(padding);
+        if (glassDrawableMenu != null) glassDrawableMenu.setPadding(padding);
+        invalidate();
+    }
+
+    public void setGlassTitleTextSize(int size) {
+        glassTitleTextSize = size;
+        requestLayout();
+    }
+
     public void setupGlass(BlurredBackgroundDrawableViewFactory factory, BlurredBackgroundColorProvider colorProvider) {
         setupGlass(factory, colorProvider, false);
     }
@@ -235,15 +299,27 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     public void setupGlass(BlurredBackgroundDrawableViewFactory factory,
                            BlurredBackgroundColorProvider colorProvider,
                            boolean isForum) {
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) {
+            glassMode = false;
+            glassFlatDivider = false;
+            setBackgroundColor(Theme.getColor(Theme.key_actionBarDefault, resourcesProvider));
+            if (menu != null) { menu.setTranslationX(0); menu.setGlassMode(false); }
+            if (backButtonImageView != null) backButtonImageView.setTranslationX(0);
+            return;
+        }
         setBackground(null);
         setClipChildren(false);
         glassMode = true;
-        glassModeIsForum = isForum;
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
+            glassPadding = 0;
+            glassTitleTextSize = 17;
+        }
+        glassModeIsForum = isForum && !isTitleCentered();
 
         glassDrawable = factory.create(this)
             .setColorProvider(colorProvider)
-            .setPadding(dp(6));
-        if (isForum) {
+            .setPadding(glassPadding);
+        if (glassModeIsForum) {
             glassDrawable.setRadius(dp(18.33f), dp(23), dp(23), dp(18.33f));
         } else {
             glassDrawable.setRadius(dp(23));
@@ -253,40 +329,51 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         glassDrawableBack = factory.create(this)
             .setColorProvider(colorProvider)
             .setRadius(dp(23))
-            .setPadding(dp(6));
+            .setPadding(glassPadding);
 
         glassDrawableMenu = factory.create(this)
             .setColorProvider(colorProvider)
             .setRadius(dp(23))
-            .setPadding(dp(6));
+            .setPadding(glassPadding);
 
         if (menu != null) {
-            menu.setTranslationX(-dp(10));
+            menu.setTranslationX(glassMenuTranslationX());
             menu.setGlassMode(true);
         }
         if (actionMode != null) {
-            actionMode.setTranslationX(-dp(10));
+            actionMode.setTranslationX(glassMenuTranslationX());
             actionMode.setGlassMode(true);
         }
         if (backButtonImageView != null) {
-            backButtonImageView.setTranslationX(dp(2));
+            backButtonImageView.setTranslationX(glassBackTranslationX());
         }
-        applyGlassAvatarSquare();
+        applyGlassAvatarCorners();
     }
 
-    public void setGlassAvatarSquare(boolean square) {
-        if (glassAvatarSquare == square) {
+    public void setGlassAvatarCorners(int corners) {
+        if (glassAvatarCorners == corners) {
             return;
         }
-        glassAvatarSquare = square;
-        applyGlassAvatarSquare();
+        glassAvatarCorners = corners;
+        applyGlassAvatarCorners();
         invalidate();
     }
 
-    private void applyGlassAvatarSquare() {
-        if (glassDrawable instanceof BlurredBackgroundDrawable) {
+    private float glassAvatarRadius() {
+        if (glassAvatarCorners == AndroidUtilities.AVATAR_CORNERS_SQUARE) {
+            return 0;
+        }
+        if (glassAvatarCorners == AndroidUtilities.AVATAR_CORNERS_FORUM || glassModeIsForum) {
+            return dp(18.33f);
+        }
+        return dp(23);
+    }
+
+    private void applyGlassAvatarCorners() {
+        if (glassDrawable != null) {
             final float r = dp(23);
-            ((BlurredBackgroundDrawable) glassDrawable).setRadius(glassAvatarSquare ? 0 : r, r, r, glassAvatarSquare ? 0 : r, false);
+            final float r2 = glassAvatarRadius();
+            glassDrawable.setRadius(r2, r, r, r2, false);
         }
     }
 
@@ -301,11 +388,14 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         if (backButtonImageView != null) {
             return;
         }
-        backButtonImageView = new ImageView(getContext());
+        backButtonImageView = new UnreadImageView(getContext());
         backButtonImageView.setScaleType(ImageView.ScaleType.CENTER);
         backButtonImageView.setBackgroundDrawable(Theme.createSelectorDrawable(itemsBackgroundColor));
         backButtonImageView.setPadding(dp(1), 0, 0, 0);
         addView(backButtonImageView, LayoutHelper.createFrame(54, 54, Gravity.LEFT | Gravity.TOP));
+        if (glassMode) {
+            backButtonImageView.setTranslationX(glassBackTranslationX()); // DevGram: кнопка создана уже после setupGlass
+        }
 
         backButtonImageView.setOnClickListener(v -> {
             if (!actionModeVisible && isSearchFieldVisible) {
@@ -341,6 +431,10 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         } else if (drawable instanceof BitmapDrawable || drawable instanceof VectorDrawable) {
             backButtonImageView.setColorFilter(new PorterDuffColorFilter(itemsColor, PorterDuff.Mode.SRC_IN));
         }
+        if (mAlwaysApplyColorFilterToBackButton) {
+            backButtonImageView.setColorFilter(new PorterDuffColorFilter(itemsColor, PorterDuff.Mode.SRC_IN));
+        }
+
         checkBackButtonLayerType();
     }
 
@@ -494,6 +588,12 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         checkBackButtonLayerType();
     }
 
+    private boolean mAlwaysApplyColorFilterToBackButton;
+
+    public void alwaysApplyColorFilterToBackButton() {
+        mAlwaysApplyColorFilterToBackButton = true;
+    }
+
     private void createSubtitleTextView() {
         if (subtitleTextView != null) {
             return;
@@ -553,17 +653,18 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         }
         titleTextView[i] = new SimpleTextView(getContext());
         titleTextView[i].devgramHideStatusGate = true; // DevGram: «Скрыть статус» прячет эмодзи-статус в шапке
-        if (org.telegram.messenger.DevGramConfig.centerTitle) { // DevGram (как exteraGram): заголовок по центру
-            isCenterTitle = true;
-        }
-        titleTextView[i].setGravity(isCenterTitle ? Gravity.CENTER : Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        // Swiftgram centers the measured title view itself. SimpleTextView computes
+        // centered text offsets before shrinking a wrap-content view, clipping it.
+        titleTextView[i].setGravity(isTitleCentered() && !org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") ? Gravity.CENTER : Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) titleTextView[i].setWidthWrapContent(true);
         if (titleColorToSet != 0) {
             titleTextView[i].setTextColor(titleColorToSet);
         } else {
             titleTextView[i].setTextColor(getThemedColor(Theme.key_actionBarDefaultTitle));
         }
         titleTextView[i].setEmojiColor(titleTextView[i].getTextColor());
-        titleTextView[i].setTypeface(AndroidUtilities.bold());
+        titleTextView[i].setTypeface(org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")
+                ? android.graphics.Typeface.create("sans-serif-semibold", android.graphics.Typeface.NORMAL) : AndroidUtilities.bold());
         titleTextView[i].setDrawablePadding(dp(4));
         titleTextView[i].setPadding(0, dp(8), 0, dp(8));
         titleTextView[i].setRightDrawableTopPadding(-dp(1));
@@ -575,16 +676,28 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     }
 
     private boolean isCenterTitle;
+    public boolean doNotDrawCenterGlass;
+    private boolean centerTitleAndGlass;
 
     public void centerTitle() {
         isCenterTitle = true;
         if (titleTextView != null) {
             for (int a = 0; a < titleTextView.length; a++) {
                 if (titleTextView[a] != null) {
-                    titleTextView[a].setGravity(Gravity.CENTER);
+                    titleTextView[a].setGravity(org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") ? Gravity.LEFT | Gravity.CENTER_VERTICAL : Gravity.CENTER);
                 }
             }
         }
+    }
+
+    public void setCenterTitleAndGlass(boolean value) {
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) value = false;
+        centerTitleAndGlass = value;
+        if (value) {
+            centerTitle();
+        }
+        requestLayout();
+        invalidate();
     }
 
     public void setTitleRightMargin(int value) {
@@ -596,12 +709,24 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     }
 
     public void setTitle(CharSequence value, Drawable rightDrawable) {
+        CharSequence originalValue = value;
+        if (originalValue != null && originalValue.toString().startsWith("👻 ")) {
+            originalValue = originalValue.subSequence(3, originalValue.length());
+        }
+        if (originalValue != null && org.telegram.messenger.DevGramConfig.displayGhostStatus
+                && org.telegram.messenger.DevGramGhostSettings.isActive(org.telegram.messenger.UserConfig.selectedAccount)
+                && !originalValue.toString().startsWith("👻 ")) {
+            value = "👻 " + originalValue;
+        } else {
+            value = originalValue;
+        }
         if (value != null && titleTextView[0] == null) {
             createTitleTextView(0);
         }
         if (titleTextView[0] != null) {
             titleTextView[0].setVisibility(value != null && !isSearchFieldVisible ? VISIBLE : INVISIBLE);
-            titleTextView[0].setText(lastTitle = value);
+            lastTitle = originalValue;
+            titleTextView[0].setText(value);
             if (attached && lastRightDrawable instanceof AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable) {
                 ((AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable) lastRightDrawable).setParentView(null);
             }
@@ -713,6 +838,10 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         }
         menu = new ActionBarMenu(getContext(), this);
         addView(menu, 0, LayoutHelper.createFrame(LayoutHelper.WRAP_CONTENT, LayoutHelper.MATCH_PARENT, Gravity.RIGHT));
+        if (glassMode) { // DevGram: меню создано уже после setupGlass
+            menu.setTranslationX(glassMenuTranslationX());
+            menu.setGlassMode(true);
+        }
         return menu;
     }
 
@@ -1196,6 +1325,22 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         return actionBarColor;
     }
 
+    int getTitleColorToSet() {
+        return titleColorToSet;
+    }
+
+    int getSubtitleColorInternal() {
+        return subtitleTextView != null ? subtitleTextView.getTextColor() : 0;
+    }
+
+    int getActionModeColorFor(View view) {
+        return actionMode != null && actionMode == view ? actionModeColor : 0;
+    }
+
+    boolean isActionModeView(View view) {
+        return actionMode != null && actionMode == view;
+    }
+
     public boolean isActionModeShowed() {
         return actionMode != null && actionModeVisible;
     }
@@ -1240,15 +1385,17 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         alphaUpdate.addUpdateListener(anm -> {
             searchFieldVisibleAlpha = (float) anm.getAnimatedValue();
 
-            if (glassDrawable != null && glassModeIsForum) {
+            if (glassDrawable != null) {
                 final float r1 = dp(23);
-                final float r2 = lerp(dp(18.33f), dp(23), searchFieldVisibleAlpha);
+                final float r2 = lerp(glassAvatarRadius(), dp(23), searchFieldVisibleAlpha);
                 glassDrawable.setRadius(r2, r1, r1, r2);
                 invalidate();
             }
 
-            if (glassMode && menu != null) {
-                menu.setTranslationX(-lerp((float) dp(10), dp(5), searchFieldVisibleAlpha));
+            if ((glassMode || org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) && menu != null) {
+                menu.setTranslationX(org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")
+                        ? -dp(16) * (1 - searchFieldVisibleAlpha)
+                        : -lerp((float) dp(10), dp(5), searchFieldVisibleAlpha));
             }
             if (backgroundUpdateListener != null) {
                 backgroundUpdateListener.run();
@@ -1414,6 +1561,7 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
 
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") && getBackground() != null) setBackground(null);
         int width = MeasureSpec.getSize(widthMeasureSpec);
         int height = MeasureSpec.getSize(heightMeasureSpec);
         int actionBarHeight = getCurrentActionBarHeight();
@@ -1433,8 +1581,12 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
 
         int textLeft;
         if (backButtonImageView != null && backButtonImageView.getVisibility() != GONE) {
-            backButtonImageView.measure(MeasureSpec.makeMeasureSpec(dp(54), MeasureSpec.EXACTLY), actionBarHeightSpec);
+            measureBackButton(actionBarHeightSpec);
             textLeft = dp(AndroidUtilities.isTablet() ? 80 : 72);
+            if (countLayout != null) {
+                countLayout.measure(MeasureSpec.makeMeasureSpec(dp(100), MeasureSpec.EXACTLY), actionBarHeightSpec);
+                updateBackPillWidth(true);
+            }
         } else {
             textLeft = dp(AndroidUtilities.isTablet() ? 26 : 18);
         }
@@ -1468,14 +1620,20 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
 
         for (int i = 0; i < 2; i++) {
             if (titleTextView[0] != null && titleTextView[0].getVisibility() != GONE || subtitleTextView != null && subtitleTextView.getVisibility() != GONE) {
-                int availableWidth = width - (menu != null ? menu.getMeasuredWidth() : 0) - dp(16) - textLeft - titleRightMargin;
+                // A closing search field keeps filling the menu during its fade-out; don't squeeze the title for it.
+                int titleMenuWidth = menu != null ? menu.getMeasuredWidth() - (isSearchFieldVisible ? 0 : menu.getClosingSearchFieldWidth()) : 0;
+                int availableWidth = isTitleCentered() ? width - dp(120) : width - titleMenuWidth - dp(16) - textLeft - titleRightMargin;
+                if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
+                    availableWidth = width - swiftgramLeftTitleInset() - swiftgramRightTitleInset();
+                }
+                availableWidth = Math.max(availableWidth, 0);
 
                 if (((fromBottom && i == 0) || (!fromBottom && i == 1)) && overlayTitleAnimation && titleAnimationRunning) {
-                    titleTextView[i].setTextSize(glassMode ? 17 : !AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20);
+                    titleTextView[i].setTextSize(glassMode ? glassTitleTextSize : !AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20);
                 } else {
                     if (titleTextView[0] != null && titleTextView[0].getVisibility() != GONE && subtitleTextView != null && subtitleTextView.getVisibility() != GONE) {
                         if (titleTextView[i] != null) {
-                            titleTextView[i].setTextSize(glassMode ? 17 : AndroidUtilities.isTablet() ? 20 : 18);
+                            titleTextView[i].setTextSize(glassMode ? glassTitleTextSize : AndroidUtilities.isTablet() ? 20 : 18);
                         }
                         subtitleTextView.setTextSize(AndroidUtilities.isTablet() ? 16 : 14);
                         if (additionalSubtitleTextView != null) {
@@ -1483,7 +1641,7 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
                         }
                     } else {
                         if (titleTextView[i] != null && titleTextView[i].getVisibility() != GONE) {
-                            titleTextView[i].setTextSize(glassMode ? 17 : !AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20);
+                            titleTextView[i].setTextSize(glassMode ? glassTitleTextSize : !AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 18 : 20);
                         }
                         if (subtitleTextView != null && subtitleTextView.getVisibility() != GONE) {
                             subtitleTextView.setTextSize(!AndroidUtilities.isTablet() && getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 14 : 16);
@@ -1495,6 +1653,7 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
                 }
 
                 if (titleTextView[i] != null && titleTextView[i].getVisibility() != GONE) {
+                    if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) titleTextView[i].setTextSize(17);
                     titleTextView[i].measure(MeasureSpec.makeMeasureSpec(availableWidth, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(dp(24) + titleTextView[i].getPaddingTop() + titleTextView[i].getPaddingBottom(), MeasureSpec.AT_MOST));
                     if (centerScale) {
                         CharSequence text = titleTextView[i].getText();
@@ -1527,7 +1686,7 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         int childCount = getChildCount();
         for (int i = 0; i < childCount; i++) {
             View child = getChildAt(i);
-            if (child.getVisibility() == GONE || child == titleTextView[0] || child == titleTextView[1] || child == additionalSubTitleOverlayContainer || child == subtitleTextView || child == menu || child == backButtonImageView || child == additionalSubtitleTextView || child == avatarSearchImageView) {
+            if (child.getVisibility() == GONE || child == titleTextView[0] || child == titleTextView[1] || child == additionalSubTitleOverlayContainer || child == subtitleTextView || child == menu || child == backButtonImageView || child == countLayout || child == additionalSubtitleTextView || child == avatarSearchImageView) {
                 continue;
             }
             measureChildWithMargins(child, widthMeasureSpec, 0, MeasureSpec.makeMeasureSpec(getMeasuredHeight(), MeasureSpec.EXACTLY), 0);
@@ -1550,16 +1709,33 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
 
         int textLeft;
         if (backButtonImageView != null && backButtonImageView.getVisibility() != GONE) {
-            backButtonImageView.layout(0, additionalTop, backButtonImageView.getMeasuredWidth(), additionalTop + backButtonImageView.getMeasuredHeight());
+            int backLeft = org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") ? dp(16) : 0;
+            if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) backButtonImageView.setTranslationX(0);
+            backButtonImageView.layout(backLeft, additionalTop, backLeft + backButtonImageView.getMeasuredWidth(), additionalTop + backButtonImageView.getMeasuredHeight());
             textLeft = glassMode ? dp(76) : dp(AndroidUtilities.isTablet() ? 80 : 72);
+            if (countLayout != null) {
+                if (iOSUnreadBadgeAvailable()) {
+                    int cw = countLayout.getMeasuredWidth();
+                    int ch = countLayout.getMeasuredHeight();
+                    int cl = backLeft + dp(BACK_COUNTER_LEFT_OFFSET_DP);
+                    int ct = additionalTop + (backButtonImageView.getMeasuredHeight() - ch) / 2;
+                    countLayout.layout(cl, ct, cl + cw, ct + ch);
+                } else {
+                    countLayout.layout(dp(30), additionalTop - dp(15), countLayout.getMeasuredWidth(), additionalTop + countLayout.getMeasuredHeight());
+                }
+            }
         } else {
             textLeft = glassMode ? dp(24) : dp(AndroidUtilities.isTablet() ? 26 : 18);
         }
         textLeft += additionalTextLeft;
 
         if (menu != null && menu.getVisibility() != GONE) {
-            int menuLeft = menu.searchFieldVisible() ? dp(menuOccupyBack ? 0 : AndroidUtilities.isTablet() ? 74 : 66) : (right - left) - menu.getMeasuredWidth();
+            int menuLeft = menu.searchFieldVisible() ? dp(menuOccupyBack ? 0 : AndroidUtilities.isTablet() ? 74 : 66) : (getMeasuredWidth()) - menu.getMeasuredWidth();
             menu.layout(menuLeft, additionalTop, menuLeft + menu.getMeasuredWidth(), additionalTop + menu.getMeasuredHeight());
+            if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
+                // The source pill has a 16pt trailing inset, including bars without setupGlass.
+                menu.setTranslationX(-dp(16) * (1 - searchFieldVisibleAlpha));
+            }
         }
 
         for (int i = 0; i < 2; i++) {
@@ -1574,7 +1750,12 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
                         textTop = (getCurrentActionBarHeight() - titleTextView[i].getTextHeight()) / 2;
                     }
                 }
-                titleTextView[i].layout(textLeft, additionalTop + textTop - titleTextView[i].getPaddingTop(), textLeft + titleTextView[i].getMeasuredWidth(), additionalTop + textTop + titleTextView[i].getTextHeight() - titleTextView[i].getPaddingTop() + titleTextView[i].getPaddingBottom());
+                int titleLeft = textLeft;
+                if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
+                    titleLeft = (int) org.telegram.ui.Components.DevGramSwiftgramHeaderLayout.titleX(getMeasuredWidth(), 0, 0,
+                            swiftgramLeftTitleInset(), swiftgramRightTitleInset(), titleTextView[i].getMeasuredWidth());
+                }
+                titleTextView[i].layout(titleLeft, additionalTop + textTop - titleTextView[i].getPaddingTop(), titleLeft + titleTextView[i].getMeasuredWidth(), additionalTop + textTop + titleTextView[i].getTextHeight() - titleTextView[i].getPaddingTop() + titleTextView[i].getPaddingBottom());
             }
         }
         if (additionalSubTitleOverlayContainer != null) {
@@ -1603,7 +1784,7 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         int childCount = getChildCount();
         for (int i = 0; i < childCount; i++) {
             View child = getChildAt(i);
-            if (child.getVisibility() == GONE || child == titleTextView[0] || child == titleTextView[1] || child == additionalSubTitleOverlayContainer || child == subtitleTextView || child == menu || child == backButtonImageView || child == additionalSubtitleTextView || child == avatarSearchImageView) {
+            if (child.getVisibility() == GONE || child == titleTextView[0] || child == titleTextView[1] || child == additionalSubTitleOverlayContainer || child == subtitleTextView || child == menu || child == backButtonImageView || child == countLayout || child == additionalSubtitleTextView || child == avatarSearchImageView) {
                 continue;
             }
 
@@ -1624,10 +1805,10 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
 
             switch (absoluteGravity & Gravity.HORIZONTAL_GRAVITY_MASK) {
                 case Gravity.CENTER_HORIZONTAL:
-                    childLeft = (right - left - width) / 2 + lp.leftMargin - lp.rightMargin;
+                    childLeft = (getMeasuredWidth() - width) / 2 + lp.leftMargin - lp.rightMargin;
                     break;
                 case Gravity.RIGHT:
-                    childLeft = right - width - lp.rightMargin;
+                    childLeft = getMeasuredWidth() - width - lp.rightMargin;
                     break;
                 case Gravity.LEFT:
                 default:
@@ -1643,6 +1824,10 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
                     break;
                 default:
                     childTop = lp.topMargin;
+            }
+            if (child == swiftgramLeadingControl && org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
+                childLeft = dp(16);
+                childTop = additionalTop + (getCurrentActionBarHeight() - height) / 2;
             }
             child.layout(childLeft, childTop, childLeft + width, childTop + height);
         }
@@ -1764,13 +1949,15 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
                 ellipsizeSpanAnimator.addView(titleTextView[1]);
             }
             overlayTitleAnimationInProgress = true;
+            // the new title keeps the alpha the title had, e.g. hidden under the topics opened in the side panel
+            final float titleAlpha = adaptiveBackgroundHideTitle ? 1.0f - onTopAnimated : titleTextView[0].getAlpha();
             SimpleTextView tmp = titleTextView[1];
             titleTextView[1] = titleTextView[0];
             titleTextView[0] = tmp;
             titleTextView[0].setAlpha(0);
             titleTextView[0].setTranslationY(-dp(20));
             titleTextView[0].animate()
-                    .alpha(adaptiveBackgroundHideTitle ? 1.0f - onTopAnimated : 1f)
+                    .alpha(titleAlpha)
                     .translationY(0)
                     .setDuration(220).start();
             ViewPropertyAnimator animator = titleTextView[1].animate()
@@ -1868,6 +2055,10 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
                 menu.updateItemsColor();
             }
         }
+
+        if (backButtonImageView != null && mAlwaysApplyColorFilterToBackButton) {
+            backButtonImageView.setColorFilter(new PorterDuffColorFilter(itemsColor, PorterDuff.Mode.SRC_IN));
+        }
     }
 
     public void setCastShadows(boolean value) {
@@ -1896,6 +2087,47 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     }
 
     @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (chatAvatarContainer != null && glassMode) {
+            if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                final int x = (int) ev.getX();
+                final int y = (int) ev.getY();
+                View child = findChildUnder(this, x, y, chatAvatarContainer);
+                if (child == null) {
+                    child = findChildUnder(this, x, y, null);
+                }
+
+                boolean contains = false;
+                contains |= glassDrawable != null && glassDrawable.getBounds().contains(x, y);
+                if (child != null && child != chatAvatarContainer) {
+                    contains |= glassDrawableBack != null && glassDrawableBack.getBounds().contains(x, y);
+                    contains |= glassDrawableMenu != null && glassDrawableMenu.getBounds().contains(x, y);
+                }
+
+                if (!contains) {
+                    return false;
+                }
+            }
+        }
+
+        return super.dispatchTouchEvent(ev);
+    }
+
+    public static View findChildUnder(ViewGroup parent, float x, float y, View exclude) {
+        for (int i = parent.getChildCount() - 1; i >= 0; i--) {
+            View child = parent.getChildAt(i);
+
+            if (child.getVisibility() != View.VISIBLE || child == exclude) continue;
+
+            if (x >= child.getX() && x <= (child.getX() + child.getWidth())
+                    && y >= child.getTop() && y <= child.getBottom()) {
+                return child;
+            }
+        }
+        return null;
+    }
+
+    @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (forceSkipTouches) {
             return false;
@@ -1904,6 +2136,7 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     }
 
     public static int getCurrentActionBarHeight() {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) return dp(60);
         if (AndroidUtilities.displaySize.x > AndroidUtilities.displaySize.y) {
             return dp(48);
         } else {
@@ -1986,6 +2219,9 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         attached = true;
+        ghostStatusObservedAccount = org.telegram.messenger.UserConfig.selectedAccount;
+        NotificationCenter.getInstance(ghostStatusObservedAccount)
+                .addObserver(this, NotificationCenter.mainUserInfoChanged);
         updateAttachState();
         if (actionModeVisible) {
             final int color = actionModeColor == 0 ? actionBarColor : actionModeColor;
@@ -2005,6 +2241,11 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        if (ghostStatusObservedAccount >= 0) {
+            NotificationCenter.getInstance(ghostStatusObservedAccount)
+                    .removeObserver(this, NotificationCenter.mainUserInfoChanged);
+            ghostStatusObservedAccount = -1;
+        }
         attached = false;
         updateAttachState();
         if (actionModeVisible) {
@@ -2020,6 +2261,13 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         }
         if (lastRightDrawable instanceof AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable) {
             ((AnimatedEmojiDrawable.SwapAnimatedEmojiDrawable) lastRightDrawable).setParentView(null);
+        }
+    }
+
+    @Override
+    public void didReceivedNotification(int id, int account, Object... args) {
+        if (id == NotificationCenter.mainUserInfoChanged && lastTitle != null) {
+            setTitle(lastTitle, lastRightDrawable);
         }
     }
 
@@ -2139,28 +2387,42 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     }
 
     public void checkAvatarContainerWidth(boolean animated) {
-        if (chatAvatarContainer == null) {
+        if (getWidth() == 0) {
             return;
         }
 
-        final boolean hasAvatar = chatAvatarContainer.hasVisibleAvatar();
-        int visualWidth = chatAvatarContainer.getVisualWidth();
-        if (hasAvatar) {
-            visualWidth = Math.max(visualWidth, dp(192));
+        if (chatAvatarContainer != null) {
+            final boolean hasAvatar = chatAvatarContainer.hasVisibleAvatar();
+            int visualWidth = chatAvatarContainer.getVisualWidth();
+            if (hasAvatar) {
+                //visualWidth = Math.max(visualWidth, dp(168));
+            }
+
+            final int width = Math.min(getMeasuredWidth() - dp(6 + 46 + 6 + 6 + 46 + 6), visualWidth);
+            if (animated) {
+                if (animatorAvatarContainerWidth.getToFactor() != width) {
+                    animatorAvatarContainerWidth.animateTo(width);
+                }
+            } else {
+                animatorAvatarContainerWidth.forceFactor(width);
+            }
+            animatorAvatarContainerHasAvatar.setValue(hasAvatar, animated);
         }
 
-        final int width = Math.min(getMeasuredWidth() - dp(6 + 46 + 6 + 6 + 46 + 6), visualWidth);
-        if (animated) {
-            if (animatorAvatarContainerWidth.getToFactor() != width) {
-                animatorAvatarContainerWidth.animateTo(width);
+        if (isAdaptiveWidthSupported()) {
+            final int targetWidth = getAdaptiveTitleTargetWidth();
+            if (animated) {
+                if (animatorAdaptiveWidth.getToFactor() != targetWidth) {
+                    animatorAdaptiveWidth.animateTo(targetWidth);
+                }
+            } else {
+                animatorAdaptiveWidth.forceFactor(targetWidth);
             }
-        } else {
-            animatorAvatarContainerWidth.forceFactor(width);
         }
-        animatorAvatarContainerHasAvatar.setValue(hasAvatar, animated);
     }
 
     private final FactorAnimator animatorAvatarContainerWidth = new FactorAnimator(0, this, CubicBezierInterpolator.EASE_OUT_QUINT, 380);
+    private final FactorAnimator animatorAdaptiveWidth = new FactorAnimator(0, this, CubicBezierInterpolator.EASE_OUT_QUINT, 380);
     private final BoolAnimator animatorAvatarContainerHasAvatar = new BoolAnimator(0, this, CubicBezierInterpolator.EASE_OUT_QUINT, 380);
 
     private final FactorAnimator animatorMenuItemsWidth = new FactorAnimator(0, this, CubicBezierInterpolator.EASE_OUT_QUINT, 320);
@@ -2168,11 +2430,16 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
 
     @Override
     public void onFactorChanged(int id, float factor, float fraction, FactorAnimator callee) {
+        if (callee == animatorBackPillWidth) {
+            relayoutBackButtonForPill();
+        }
         invalidate();
     }
 
     private int forcedMenuWidth;
+    private int forcedMenuMinWidth;
     private boolean hasForcedMenuWidth;
+    private boolean hasForcedMenuMinWidth;
 
     public void setForcedMenuWidth(int width) {
         hasForcedMenuWidth = true;
@@ -2182,7 +2449,116 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         }
     }
 
+    public void setForcedMenuMinWidth(int width) {
+        hasForcedMenuMinWidth = true;
+        if (forcedMenuMinWidth != width) {
+            forcedMenuMinWidth = width;
+            invalidate();
+        }
+    }
+
     private boolean isAnimationsAllowed;
+    private final Paint swiftgramNavigationPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final android.graphics.Path swiftgramNavigationClip = new android.graphics.Path();
+
+    private void drawSwiftgramPill(Canvas canvas, Drawable glass, int left, int top, int right, int bottom, int alpha) {
+        if (glass != null) {
+            glass.setBounds(left, top, right, bottom); glass.setAlpha(alpha); glass.draw(canvas);
+            return;
+        }
+        if (right <= left || bottom <= top || alpha <= 0) return;
+        boolean dark = Theme.isCurrentThemeDark();
+        int surface = getThemedColor(Theme.key_windowBackgroundWhite);
+        boolean lightIcons = androidx.core.graphics.ColorUtils.calculateLuminance(itemsColor) > .7;
+        if (lightIcons && androidx.core.graphics.ColorUtils.calculateLuminance(surface) > .7) surface = 0xff000000;
+        swiftgramNavigationPaint.setColor(surface);
+        swiftgramNavigationPaint.setAlpha(Math.round(alpha * (dark ? .8f : .78f)));
+        AndroidUtilities.rectTmp.set(left, top, right, bottom);
+        if (contentView != null && blurredBackground) {
+            canvas.save();
+            swiftgramNavigationClip.rewind(); swiftgramNavigationClip.addRoundRect(AndroidUtilities.rectTmp, dp(22), dp(22), android.graphics.Path.Direction.CW);
+            canvas.clipPath(swiftgramNavigationClip);
+            AndroidUtilities.rectTmp2.set(left, top, right, bottom);
+            contentView.drawBlurRect(canvas, getY(), AndroidUtilities.rectTmp2, swiftgramNavigationPaint, true);
+            canvas.restore();
+        } else canvas.drawRoundRect(AndroidUtilities.rectTmp, dp(22), dp(22), swiftgramNavigationPaint);
+    }
+
+    private View swiftgramLeadingControl;
+    public void setSwiftgramLeadingControl(View control) { swiftgramLeadingControl = control; requestLayout(); }
+    public int getSwiftgramLeadingContentEnd() {
+        return swiftgramLeadingControl != null && swiftgramLeadingControl.getVisibility() == VISIBLE
+                ? Math.round(swiftgramLeadingControl.getX() + swiftgramLeadingControl.getMeasuredWidth()) : dp(16);
+    }
+
+    private int swiftgramLeftTitleInset() {
+        if (swiftgramLeadingControl != null && swiftgramLeadingControl.getVisibility() == VISIBLE) return getSwiftgramLeadingContentEnd() + dp(8);
+        return dp(16) + (backButtonImageView != null && backButtonImageView.getVisibility() == VISIBLE
+                ? backButtonImageView.getMeasuredWidth() + dp(8) : 0);
+    }
+
+    private int swiftgramRightTitleInset() {
+        return dp(16) + (menu != null && menu.getVisibility() == VISIBLE && !isSearchFieldVisible
+                ? Math.max(0, menu.getMeasuredWidth() - menu.getClosingSearchFieldWidth()) + dp(8) : 0);
+    }
+
+    /** The source navigation row has two 44pt glass button groups and an unboxed centered title. */
+    private float swiftgramChatPillLeft, swiftgramChatPillRight;
+
+    public float getSwiftgramChatClipLeft() { return swiftgramChatPillLeft; }
+    public float getSwiftgramChatClipRight() { return swiftgramChatPillRight; }
+
+    public int getSwiftgramChatContentLimit() {
+        ChatAvatarContainer chat = chatAvatarContainer2 != null ? chatAvatarContainer2 : chatAvatarContainer;
+        float density = AndroidUtilities.density;
+        float back = backButtonImageView != null && backButtonImageView.getVisibility() == VISIBLE ? backButtonImageView.getMeasuredWidth() / density : 0;
+        float trailing = menu != null && menu.getVisibility() == VISIBLE ? Math.max(0, menu.getItemsMeasuredWidth(false)) / density : 0;
+        return Math.max(0, (int) (density * org.telegram.ui.Components.DevGramSwiftgramHeaderLayout.chatContentLimit(
+                getMeasuredWidth() / density, back, trailing, chat != null && chat.hasVisibleAvatar())));
+    }
+
+    private void drawSwiftgramNavigation(Canvas canvas) {
+        int y = (occupyStatusBar ? AndroidUtilities.statusBarHeight : 0) + dp(8);
+        int size = dp(44), inset = dp(16);
+        if (backButtonImageView != null && backButtonImageView.getVisibility() == VISIBLE) {
+            drawSwiftgramPill(canvas, glassDrawableBack, inset, y, inset + backButtonImageView.getMeasuredWidth(), y + size, 255);
+        }
+        int menuWidth = menu != null && menu.getVisibility() == VISIBLE ? Math.max(0, menu.getItemsWidth()) : 0;
+        ChatAvatarContainer chatTitle = chatAvatarContainer2 != null ? chatAvatarContainer2 : chatAvatarContainer;
+        boolean hasAvatar = chatTitle != null && chatTitle.hasVisibleAvatar();
+        int trailingWidth = Math.max(menuWidth, hasAvatar ? size : 0);
+        if (menuWidth > 0 && !hideGlassMenuPill && !doNotDrawGlassMenu && !glassOnlyBack) {
+            drawSwiftgramPill(canvas, glassDrawableMenu, getWidth() - inset - menuWidth, y, getWidth() - inset, y + size, Math.round(255 * (1 - searchFactor)));
+        }
+        if (searchFactor > 0) {
+            drawSwiftgramPill(canvas, glassDrawable, inset + (backButtonImageView == null ? 0 : size + dp(8)), y,
+                    getWidth() - inset, y + size, Math.round(255 * searchFactor));
+        }
+        if (chatTitle != null && chatTitle.getVisibility() == VISIBLE && drawGlassTitle && !glassOnlyBack) {
+            // ChatTitleComponent: min 150pt content, 12pt side insets and 44pt pill.
+            SimpleTextView title = chatTitle.getTitleTextView();
+            View subtitle = chatTitle.getSubtitleTextView();
+            int leftLimit = inset + (backButtonImageView == null ? 0 : backButtonImageView.getMeasuredWidth() + dp(8));
+            int rightLimit = getWidth() - inset - trailingWidth - (trailingWidth > 0 ? dp(8) : 0);
+            float desiredWidth = title.getExactWidthIncludeDrawables();
+            if (subtitle != null && subtitle.getVisibility() == VISIBLE) desiredWidth = Math.max(desiredWidth, subtitle.getMeasuredWidth());
+            int backWidth = backButtonImageView == null || backButtonImageView.getVisibility() != VISIBLE ? 0 : backButtonImageView.getMeasuredWidth();
+            int contentWidth = (int) (AndroidUtilities.density * org.telegram.ui.Components.DevGramSwiftgramHeaderLayout.chatPillWidth(
+                    getWidth() / AndroidUtilities.density, backWidth / AndroidUtilities.density,
+                    menuWidth / AndroidUtilities.density, hasAvatar, desiredWidth / AndroidUtilities.density));
+            int pillLeft = Math.round(org.telegram.ui.Components.DevGramSwiftgramHeaderLayout.titleX(getWidth(), 0, 0, leftLimit, getWidth() - rightLimit, contentWidth));
+            swiftgramChatPillLeft = pillLeft;
+            swiftgramChatPillRight = pillLeft + contentWidth;
+            float center = pillLeft + contentWidth / 2f;
+            title.setTranslationX(center - (chatTitle.getX() + title.getLeft() + title.getWidth() / 2f));
+            if (subtitle != null) subtitle.setTranslationX(center - (chatTitle.getX() + subtitle.getLeft() + subtitle.getWidth() / 2f));
+            drawSwiftgramPill(canvas, glassDrawable, pillLeft, y, pillLeft + contentWidth, y + size, Math.round(255 * (1 - searchFactor) * (1 - getActionModeFactor())));
+        }
+        if (chatAvatarContainer2 != null && chatAvatarContainer2.isCentered() && isAvatarAlignAllowed()) {
+            if (hasAvatar) chatAvatarContainer2.alignAvatarCenter(this, getWidth() - inset - size / 2f, y + size / 2f);
+            else chatAvatarContainer2.resetAvatarAlignment();
+        }
+    }
 
     public void checkMenuItemsWidth() {
         final int defaultMenuWidth = Math.max(0, menu != null ? (int) menu.getItemsWidth() - dp(1) - dp(1) : 0);
@@ -2200,58 +2576,174 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         }
     }
 
+    public boolean doNotDrawGlassMenu;
+    private boolean drawGlassTitle = true;
+
+    public void setDrawGlassTitle(boolean draw) {
+        if (drawGlassTitle != draw) {
+            drawGlassTitle = draw;
+            invalidate();
+        }
+    }
+
     @Override
     protected void dispatchDraw(Canvas canvas) {
-        final int p = dp(6);
+        if (org.telegram.ui.Components.DevGramClassicDesign.enabled()) {
+            super.dispatchDraw(canvas);
+            return;
+        }
+        final int p = glassPadding;
         final int s = dp(46);
 
         final float actionModeFactor = getActionModeFactor();
-        final int menuWidth = hasForcedMenuWidth ? forcedMenuWidth : (int) animatorMenuItemsWidth.getFactor();
+        int defaultMenuWidth = (int) animatorMenuItemsWidth.getFactor();
+        if (chatAvatarContainer == null && menu != null && menu.isCenteredTitle()) {
+            defaultMenuWidth = lerp(Math.max(defaultMenuWidth, s), defaultMenuWidth, searchFactor);
+        }
+        final int menuWidthA = hasForcedMenuWidth ? forcedMenuWidth : defaultMenuWidth;
+        final int menuWidth = hasForcedMenuMinWidth ? Math.max((int) (forcedMenuMinWidth * (1f - searchFactor)), menuWidthA) : menuWidthA;
 
         final boolean hasBackButton = backButtonImageView != null && backButtonImageView.getVisibility() == View.VISIBLE;
 
         final int t = getHeight() - (getCurrentActionBarHeight() + s) / 2 - p;
         final int b = t + s + p * 2;
 
-        final float middlePillFactor = glassOnlyBack ? 0f : (drawGlassMiddlePill ? 1f : searchFactor);
-        if (glassDrawable != null && middlePillFactor > 0f) {
-            final int menuWidthWithPadding = menuWidth + (hasForcedMenuWidth ? (menuWidth > 0 ? p : 0) : (int) (p * animatorHasMenuItems.getFloatValue()));
-            final int rightOffset = lerp(menuWidthWithPadding, Math.max(menuWidthWithPadding, p + s), chatAvatarContainer == null ? 0f : 1f - animatorAvatarContainerHasAvatar.getFloatValue());
-
-            final int leftDefault = lerp(hasBackButton ? s + p : 0, s + p, chatAvatarContainer == null? 0f : 1f - animatorAvatarContainerHasAvatar.getFloatValue());
-            final int rightDefault = getWidth() - rightOffset;
-            final int widthDefault = rightDefault - leftDefault;
-            final int left, right;
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
+            drawSwiftgramNavigation(canvas);
+        } else if (glassFlatDivider) {
+            final boolean isDark = resourcesProvider != null ? resourcesProvider.isDark() : Theme.isCurrentThemeDark();
+            glassFlatDividerPaint.setColor(Theme.getColor(isDark ? Theme.key_actionBarDefault : Theme.key_chat_topPanelBackground, resourcesProvider));
+            // DevGram: t/b рассчитаны для позиционирования стеклянных «капсул» внутри
+            // content-области шапки (без учёта statusBarHeight) — для «капсул» это верно,
+            // но сплошная заливка в режиме «Старый» должна закрывать ActionBar целиком,
+            // включая полосу под статус-баром (getHeight() уже включает statusBarHeight,
+            // см. onMeasure), иначе там просвечивает непрокрашенный фон окна — рисуем от
+            // самого верха (y=0), а не от t.
+            canvas.drawRect(0, 0, getWidth(), b, glassFlatDividerPaint);
             if (chatAvatarContainer != null) {
-                final int width = lerp(Math.min(widthDefault, (int) animatorAvatarContainerWidth.getFactor() + p * 2), widthDefault, Math.max(searchFactor, actionModeFactor));
-                left = (rightDefault + leftDefault - width) / 2;
-                right = left + width;
-                chatAvatarContainer.setTranslationX(left
-                    - ((MarginLayoutParams)(chatAvatarContainer.getLayoutParams())).leftMargin
-                    - chatAvatarContainer.getLeftPadding()
-                    + p + dp(3));
-            } else {
-                left = leftDefault;
-                right = rightDefault;
+                chatAvatarContainer.setTranslationX(0);
             }
+        } else {
+            final float middlePillFactor = glassOnlyBack ? 0f : (drawGlassMiddlePill ? 1f : searchFactor);
+            if (glassDrawable != null && middlePillFactor > 0f) {
+                int menuWidthWithPadding = menuWidth + ((hasForcedMenuWidth || hasForcedMenuMinWidth)
+                        ? (menuWidth > 0 ? p : 0)
+                        : (int) (p * animatorHasMenuItems.getFloatValue()));
+                // Cherrygram: a centered header uses the actual menu island width,
+                // not an interpolated placeholder. The avatar is subsequently
+                // aligned to that island by ChatAvatarContainer.
+                if (isTitleCentered()) {
+                    menuWidthWithPadding = menuWidth > 0 ? menuWidth + p : 0;
+                }
+                final int rightOffset = lerp(menuWidthWithPadding,
+                        Math.max(menuWidthWithPadding, p + s),
+                        chatAvatarContainer == null ? 0f : 1f - animatorAvatarContainerHasAvatar.getFloatValue());
 
-            glassDrawable.setBounds(left, t, right, b);
-            glassDrawable.setAlpha((int) (middlePillFactor * 255));
-            glassDrawable.draw(canvas);
-        } else if (chatAvatarContainer != null) {
-            chatAvatarContainer.setTranslationX(0);
-        }
-        if (glassDrawableBack != null && hasBackButton) {
-            glassDrawableBack.setBounds(0, t, s + p * 2, b);
-            glassDrawableBack.draw(canvas);
-        }
-        if (glassDrawableMenu != null && menuWidth > 0 && !glassOnlyBack) {
-            glassDrawableMenu.setBounds(getWidth() - Math.max(s, menuWidth) - p * 2, t, getWidth(), b);
-            glassDrawableMenu.setAlpha(hasForcedMenuWidth ? 255 : (int) (255 * animatorHasMenuItems.getFloatValue()));
-            glassDrawableMenu.draw(canvas);
+                final int leftDefault = lerp(hasBackButton ? getBackPillWidth() - p : 0,
+                        s + p,
+                        chatAvatarContainer == null ? 0f : 1f - animatorAvatarContainerHasAvatar.getFloatValue());
+                final int rightDefault = getWidth() - rightOffset;
+                final int widthDefault = rightDefault - leftDefault;
+                final int left, right;
+                if (chatAvatarContainer != null) {
+                    final int width = lerp(Math.min(widthDefault,
+                                    (int) animatorAvatarContainerWidth.getFactor() + p * 2),
+                            widthDefault, Math.max(searchFactor, actionModeFactor));
+                    left = (rightDefault + leftDefault - width) / 2;
+                    right = left + width;
+
+                    final float translationX = left
+                            - ((MarginLayoutParams) chatAvatarContainer.getLayoutParams()).leftMargin
+                            - chatAvatarContainer.getLeftPadding()
+                            + p + dp(3);
+                    chatAvatarContainer.setTranslationX(translationX);
+                    chatAvatarContainer.setPivotX(chatAvatarContainer.getMeasuredWidth() / 2f - translationX);
+                } else {
+                    final int baseLeftDefault = hasBackButton ? s + p : 0;
+                    int textShift = 0;
+
+                    if (isAdaptiveWidthSupported()) {
+                        int width = (int) animatorAdaptiveWidth.getFactor();
+                        if (width <= 0) {
+                            checkAvatarContainerWidth(false);
+                            width = (int) animatorAdaptiveWidth.getFactor();
+                        }
+                        width = Math.min(widthDefault, width);
+
+                        final SimpleTextView title = chatAvatarContainer2.getTitleTextView();
+                        final float contentCenter = chatAvatarContainer2.getWidth() > 0 && title.getWidth() > 0
+                                ? chatAvatarContainer2.getX() + title.getLeft() + title.getWidth() / 2f
+                                : (baseLeftDefault + rightDefault) / 2f;
+                        // The avatar container starts after the back-button slot, so its own
+                        // center is shifted to the right. Using that coordinate for the pill
+                        // made both the real header and the preview visibly off-center. Keep
+                        // the island centered on the ActionBar, then clamp it between the
+                        // dynamically-sized back and menu/avatar islands. The text follows
+                        // the same delta, preserving Cherrygram's adaptive-width animation.
+                        final int contentNaturalLeft = Math.round(contentCenter - width / 2f);
+                        final int centeredLeft = Math.round(getWidth() / 2f - width / 2f);
+
+                        left = Math.max(leftDefault, Math.min(centeredLeft, rightDefault - width));
+                        right = left + width;
+                        textShift = left - contentNaturalLeft;
+                    } else {
+                        left = leftDefault;
+                        right = rightDefault;
+
+                        if (iOSUnreadBadgeAvailable() && !isActionModeShowed()
+                                && hasBackButton && backButtonImageView.getUnreadCount() > 0) {
+                            textShift = Math.max(0, (leftDefault - baseLeftDefault) / 2);
+                        }
+                    }
+
+                    if (chatAvatarContainer2 != null) {
+                        chatAvatarContainer2.setMoveText(iOSUnreadBadgeAvailable() && !isActionModeShowed());
+                        chatAvatarContainer2.getTitleTextView().setTranslationX(textShift);
+                        final View subtitle = chatAvatarContainer2.getSubtitleTextView();
+                        if (subtitle != null) {
+                            subtitle.setTranslationX(textShift);
+                        }
+                    }
+                }
+
+                glassDrawable.setBounds(left, t, right, b);
+                glassDrawable.setAlpha((int) (middlePillFactor * 255));
+                glassDrawable.draw(canvas);
+            } else if (chatAvatarContainer != null) {
+                chatAvatarContainer.setTranslationX(0);
+            }
+            if (glassDrawableBack != null && hasBackButton) {
+                if (iOSUnreadBadgeAvailable() && countLayout != null) {
+                    int extra = getBackPillCounterExtraWidth();
+                    int fullWidth = Math.max(1, getBackPillCounterTargetWidth());
+                    countLayout.setAlpha(Math.min(1f, extra / (float) fullWidth));
+                }
+                glassDrawableBack.setBounds(0, t, getBackPillWidth(), b);
+                glassDrawableBack.draw(canvas);
+            }
+            // DevGram: hideGlassMenuPill гасит фон только под «⋮», которую в iOS-режиме
+            // перекрывает аватарка — но та же «пилюля» используется и для панели действий
+            // при выделении сообщений (save/edit/copy/forward/delete и т.д., до 9 иконок),
+            // а аватарка на время выделения сама скрывается (checkUi_avatarContainerVisibility
+            // в ChatActivity) — прикрывать там нечего, и без этой проверки весь ряд иконок
+            // остался бы без подложки. + 12.9.7: учитываем штатный doNotDrawGlassMenu.
+            if (glassDrawableMenu != null && menuWidth > 0 && !glassOnlyBack && !doNotDrawGlassMenu && !(hideGlassMenuPill && !actionModeVisible)) {
+                glassDrawableMenu.setBounds(getWidth() - Math.max(s, menuWidth) - p * 2, t, getWidth(), b);
+                glassDrawableMenu.setAlpha(hasForcedMenuWidth || isTitleCentered() ? 255 : (int) (255 * animatorHasMenuItems.getFloatValue()));
+                glassDrawableMenu.draw(canvas);
+            }
+            if (chatAvatarContainer2 != null && chatAvatarContainer2.isCentered() && isAvatarAlignAllowed()) {
+                if (glassDrawableMenu != null && menuWidth > 0 && !glassOnlyBack && !doNotDrawGlassMenu) {
+                    chatAvatarContainer2.alignAvatarCenter(this,
+                            glassDrawableMenu.getBounds().exactCenterX(),
+                            glassDrawableMenu.getBounds().exactCenterY());
+                } else {
+                    chatAvatarContainer2.resetAvatarAlignment();
+                }
+            }
         }
 
-        if (blurredBackground && actionBarColor != Color.TRANSPARENT) {
+        if (blurredBackground && actionBarColor != Color.TRANSPARENT && !org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) {
             rectTmp.set(0, 0, getMeasuredWidth(), getMeasuredHeight());
             blurScrimPaint.setColor(actionBarColor);
             if (adaptiveBackground) {
@@ -2313,6 +2805,15 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
     @Override
     public void updateColors() {
         adaptive_updateColor();
+        if (glassDrawable != null) {
+            glassDrawable.updateColors();
+        }
+        if (glassDrawableMenu != null) {
+            glassDrawableMenu.updateColors();
+        }
+        if (glassDrawableBack != null) {
+            glassDrawableBack.updateColors();
+        }
         if (additionalSubTitleOverlayContainer != null) {
             additionalSubTitleOverlayContainer.updateColors();
         }
@@ -2453,6 +2954,272 @@ public class ActionBar extends FrameLayout implements FactorAnimator.Target, The
         setShadowAlpha((int) ((1.0f - onTopAnimated) * 0xFF));
         if (blurredBackground) {
             invalidate();
+        }
+    }
+
+    private boolean countLayoutIsVisible;
+    private boolean iosUnreadBadgeAvailable;
+    private boolean forceAdaptiveWidth;
+    public CounterView countLayout;
+    private ChatAvatarContainer chatAvatarContainer2;
+    private AnimatorSet countLayoutAnimator;
+    private final FactorAnimator animatorBackPillWidth = new FactorAnimator(0, this,
+            CubicBezierInterpolator.EASE_OUT_QUINT, 380);
+    private static final int BACK_COUNTER_LEFT_OFFSET_DP = 30;
+    private static final int BACK_COUNTER_MAX_EXTRA_DP = 35;
+
+    public void setChatAvatarContainer2(ChatAvatarContainer container) {
+        chatAvatarContainer2 = container;
+        checkAvatarContainerWidth(false);
+    }
+
+    public void setForceAdaptiveWidth(boolean force) {
+        forceAdaptiveWidth = force;
+        checkAvatarContainerWidth(false);
+    }
+
+    private boolean isAdaptiveWidthSupported() {
+        return forceAdaptiveWidth || (org.telegram.messenger.DevGramIOSConfig.adaptiveTitleWidth()
+                && chatAvatarContainer2 != null && chatAvatarContainer2.isCentered()
+                && chatAvatarContainer2.getChatActivity() != null
+                && !chatAvatarContainer2.getChatActivity().hasSelectedMessages()
+                && !chatAvatarContainer2.getChatActivity().isInSearchMode()
+                && !chatAvatarContainer2.getChatActivity().isInBubbleMode());
+    }
+
+    private int getAdaptiveTitleTargetWidth() {
+        if (chatAvatarContainer2 == null) return dp(100);
+        int title = (int) chatAvatarContainer2.getTitleTextView().getExactWidthIncludeDrawables();
+        int subtitle = 0;
+        View subtitleView = chatAvatarContainer2.getSubtitleTextView();
+        if (subtitleView instanceof SimpleTextView) {
+            subtitle = (int) ((SimpleTextView) subtitleView).getExactWidthIncludeDrawables();
+        }
+        return Math.max(dp(100), Math.max(title, subtitle) + dp(40)) + dp(15);
+    }
+
+    private boolean isTitleCentered() {
+        // The iOS option belongs to an opened chat. Reading the global preference
+        // here also centered ordinary ActionBars (for example the account name on
+        // the dialogs screen). ChatActivity supplies its centered avatar container;
+        // other screens may still opt in explicitly through centerTitle().
+        return org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") || isCenterTitle
+                || chatAvatarContainer2 != null && chatAvatarContainer2.isCentered();
+    }
+
+    private boolean isAvatarAlignAllowed() {
+        return !isActionModeShowed() && getActionModeFactor() == 0f
+                && !isSearchFieldVisible && searchFactor == 0f;
+    }
+
+    private int getBackPillCounterTargetWidth() {
+        return countLayout == null ? 0 : Math.min(dp(BACK_COUNTER_MAX_EXTRA_DP),
+                Math.max(0, countLayout.getMeasuredWidth()));
+    }
+
+    public void updateBackPillWidth(boolean animated) {
+        boolean show = iOSUnreadBadgeAvailable() && countLayout != null && backButtonImageView != null
+                && backButtonImageView.getUnreadCount() > 0 && !isActionModeShowed() && !isSearchFieldVisible;
+        int target = show ? getBackPillCounterTargetWidth() : 0;
+        if (countLayout != null && countLayoutIsVisible != show) {
+            countLayoutIsVisible = show;
+            if (countLayoutAnimator != null) countLayoutAnimator.cancel();
+            if (animated) {
+                countLayoutAnimator = new AnimatorSet();
+                ValueAnimator progress = ValueAnimator.ofFloat(show ? 0f : 1f, show ? 1f : 0f);
+                final boolean[] iconTriggered = {false};
+                progress.addUpdateListener(animation -> {
+                    float value = (float) animation.getAnimatedValue();
+                    countLayout.setScaleX(value);
+                    countLayout.setScaleY(value);
+                    countLayout.setAlpha(value);
+                    if (show && animation.getAnimatedFraction() >= .5f && !iconTriggered[0]) {
+                        iconTriggered[0] = true;
+                        updateMoveBackIconState(true);
+                    }
+                });
+                countLayoutAnimator.playTogether(progress);
+                countLayoutAnimator.setInterpolator(CubicBezierInterpolator.DEFAULT);
+                countLayoutAnimator.setDuration(380);
+                countLayoutAnimator.addListener(new AnimatorListenerAdapter() {
+                    @Override public void onAnimationStart(Animator animation) {
+                        if (!show) updateMoveBackIconState(false);
+                    }
+                });
+                countLayoutAnimator.start();
+            } else {
+                countLayout.setScaleX(show ? 1f : 0f);
+                countLayout.setScaleY(show ? 1f : 0f);
+                countLayout.setAlpha(show ? 1f : 0f);
+                updateMoveBackIconState(show);
+            }
+        }
+        if (animated) {
+            if (animatorBackPillWidth.getToFactor() != target) animatorBackPillWidth.animateTo(target);
+        } else {
+            animatorBackPillWidth.forceFactor(target);
+        }
+    }
+
+    private void updateMoveBackIconState(boolean show) {
+        if (backButtonImageView != null && backButtonImageView.getDrawable() instanceof BackDrawable) {
+            ((BackDrawable) backButtonImageView.getDrawable()).setMoveBackIcon(show && !isSearchFieldVisible);
+        }
+    }
+
+    private int getBackPillCounterExtraWidth() {
+        return !iOSUnreadBadgeAvailable() || countLayout == null ? 0
+                : Math.max(0, (int) animatorBackPillWidth.getFactor());
+    }
+
+    private int getBackPillWidth() {
+        int padding = glassPadding;
+        int width = dp(46) + padding * 2;
+        int extra = getBackPillCounterExtraWidth();
+        if (extra > 0) {
+            width = Math.max(width, dp(BACK_COUNTER_LEFT_OFFSET_DP) + extra + getBackPillCounterRightPadding());
+        }
+        return width;
+    }
+
+    public int getBackPillCounterRightPadding() {
+        int count = countLayout != null && backButtonImageView != null ? backButtonImageView.getUnreadCount() : 0;
+        int length = String.valueOf(Math.min(999, Math.max(0, count))).length();
+        return count <= 0 ? 0 : dp(length == 1 ? 3.5f : length == 2 ? 7.5f : 13.5f);
+    }
+
+    public int getBackPillGrowth() {
+        return Math.max(0, getBackPillWidth() - (dp(46) + glassPadding * 2));
+    }
+
+    private boolean isBackPillMode() {
+        return glassDrawableBack != null && iOSUnreadBadgeAvailable();
+    }
+
+    private int getBackButtonWidth() {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("navigation")) return dp(44) + getBackPillCounterExtraWidth();
+        if (!isBackPillMode()) return dp(54);
+        return Math.max(dp(54), (int) (getBackPillWidth() - glassPadding - backButtonImageView.getTranslationX()));
+    }
+
+    private void measureBackButton(int heightSpec) {
+        int width = getBackButtonWidth();
+        int paddingRight = Math.max(0, width - dp(org.telegram.messenger.DevGramSwiftgramDesign.section("navigation") ? 44 : 54));
+        if (backButtonImageView.getPaddingRight() != paddingRight) {
+            boolean old = ignoreLayoutRequest;
+            ignoreLayoutRequest = true;
+            backButtonImageView.setPadding(backButtonImageView.getPaddingLeft(), 0, paddingRight, 0);
+            ignoreLayoutRequest = old;
+        }
+        backButtonImageView.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightSpec);
+    }
+
+    private void relayoutBackButtonForPill() {
+        if (backButtonImageView == null || backButtonImageView.getVisibility() == GONE
+                || backButtonImageView.getMeasuredHeight() == 0 || backButtonImageView.getMeasuredWidth() == getBackButtonWidth()) return;
+        measureBackButton(MeasureSpec.makeMeasureSpec(backButtonImageView.getMeasuredHeight(), MeasureSpec.EXACTLY));
+        int left = backButtonImageView.getLeft();
+        int top = backButtonImageView.getTop();
+        backButtonImageView.layout(left, top, left + backButtonImageView.getMeasuredWidth(), top + backButtonImageView.getMeasuredHeight());
+    }
+
+    public void setIOSUnreadBadgeAvailable(boolean available) {
+        iosUnreadBadgeAvailable = available;
+        if (countLayout != null) countLayout.setIOSUnreadBadgeAvailable(available);
+        updateBackPillWidth(false);
+        invalidate();
+    }
+
+    public boolean iOSUnreadBadgeAvailable() {
+        return org.telegram.messenger.DevGramIOSConfig.centerChatTitle()
+                && org.telegram.messenger.DevGramIOSConfig.iosUnreadCounter()
+                && iosUnreadBadgeAvailable;
+    }
+
+    public class UnreadImageView extends ImageView {
+        private int unreadCount = -1;
+        private RippleDrawable pillRipple;
+
+        public UnreadImageView(Context context) { super(context); }
+
+        @Override public void setBackgroundDrawable(Drawable background) {
+            if (isBackPillMode()) {
+                int color = actionModeVisible ? itemsActionModeBackgroundColor : itemsBackgroundColor;
+                if (pillRipple == null) {
+                    GradientDrawable mask = new GradientDrawable();
+                    mask.setColor(Color.WHITE);
+                    mask.setCornerRadius(dp(23));
+                    pillRipple = new RippleDrawable(ColorStateList.valueOf(color), null, mask);
+                    pillRipple.setCallback(this);
+                    pillRipple.setState(getDrawableState());
+                } else pillRipple.setColor(ColorStateList.valueOf(color));
+                super.setBackgroundDrawable(null);
+            } else {
+                if (pillRipple != null) pillRipple.setCallback(null);
+                pillRipple = null;
+                super.setBackgroundDrawable(background);
+            }
+        }
+
+        @Override protected boolean verifyDrawable(@NonNull Drawable who) { return who == pillRipple || super.verifyDrawable(who); }
+        @Override protected void drawableStateChanged() { super.drawableStateChanged(); if (pillRipple != null) pillRipple.setState(getDrawableState()); }
+        @Override public void drawableHotspotChanged(float x, float y) { super.drawableHotspotChanged(x, y); if (pillRipple != null) pillRipple.setHotspot(x, y); }
+        @Override public void jumpDrawablesToCurrentState() { super.jumpDrawablesToCurrentState(); if (pillRipple != null) pillRipple.jumpToCurrentState(); }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (pillRipple != null) {
+                int padding = glassPadding;
+                int offsetX = getLeft() + (int) getTranslationX();
+                int top = ActionBar.this.getHeight() - (getCurrentActionBarHeight() + dp(46)) / 2 - getTop();
+                pillRipple.setBounds(padding - offsetX, top, getBackPillWidth() - padding - offsetX, top + dp(46));
+                pillRipple.draw(canvas);
+            }
+            super.onDraw(canvas);
+        }
+
+        private void createUnreadView(int count) {
+            if (countLayout != null) return;
+            countLayout = new CounterView(getContext(), resourcesProvider) {
+                @Override public void invalidate() {
+                    super.invalidate();
+                    if (iOSUnreadBadgeAvailable()) updateBackPillWidth(true);
+                }
+            };
+            countLayout.setReverse(!iOSUnreadBadgeAvailable());
+            countLayout.setGravity(Gravity.LEFT);
+            countLayout.setIOSUnreadBadgeAvailable(iOSUnreadBadgeAvailable());
+            if (iOSUnreadBadgeAvailable()) {
+                countLayout.setColors(Theme.key_actionBarActionModeDefault, Theme.key_actionBarActionModeDefaultIcon);
+                countLayout.setTextSize(12f);
+            }
+            addView(countLayout, LayoutHelper.createFrame(iOSUnreadBadgeAvailable() ? LayoutHelper.WRAP_CONTENT : 54,
+                    iOSUnreadBadgeAvailable() ? 24 : 54, Gravity.LEFT | Gravity.TOP));
+            setUnread(count);
+        }
+
+        public void checkUnreadView(int count) {
+            if (!org.telegram.messenger.DevGramIOSConfig.showUnreadCounter()) count = 0;
+            if (org.telegram.messenger.DevGramSwiftgramDesign.section("chat") && !iOSUnreadBadgeAvailable()) count = 0;
+            if (countLayout == null) createUnreadView(count); else setUnread(count);
+        }
+
+        public int getUnreadCount() { return unreadCount; }
+        public boolean hasIOSCounter() { return iOSUnreadBadgeAvailable() && unreadCount > 0; }
+
+        public void setUnread(int count) {
+            count = Math.min(999, Math.max(0, count));
+            if (countLayout == null) return;
+            if (count != unreadCount) {
+                unreadCount = count;
+                if (iOSUnreadBadgeAvailable()) {
+                    countLayout.setColors(Theme.key_actionBarActionModeDefault, Theme.key_actionBarActionModeDefaultIcon);
+                    countLayout.setTextSize(12f);
+                    int length = String.valueOf(count).length();
+                    countLayout.setBackgroundSize(length == 1 ? 18f : length == 2 ? 24f : 30f, 16f);
+                }
+                countLayout.setCount(count, true);
+            }
+            updateBackPillWidth(true);
         }
     }
 }

@@ -4,17 +4,18 @@ import static org.telegram.messenger.LocaleController.getString;
 
 import android.os.SystemClock;
 import android.text.TextUtils;
-
-import com.google.android.gms.common.ConnectionResult;
-import com.google.android.gms.common.GoogleApiAvailability;
-import com.google.firebase.FirebaseApp;
-import com.google.firebase.messaging.FirebaseMessaging;
 import android.util.Base64;
 import android.util.SparseBooleanArray;
 
 import androidx.annotation.IntDef;
 import androidx.annotation.Keep;
 import androidx.collection.LongSparseArray;
+
+// DevGram: FCM через свой rewrite-шлюз (см. GooglePushListenerServiceProvider.onRequestPushToken)
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.firebase.FirebaseApp;
+import com.google.firebase.messaging.FirebaseMessaging;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -57,6 +58,9 @@ public class PushListenerController {
         Utilities.stageQueue.postRunnable(() -> {
             ConnectionsManager.setRegId(token, pushType, SharedConfig.pushStringStatus);
             if (token == null) {
+                return;
+            }
+            if (pushType == SharedConfig.pushType && token.equals(SharedConfig.pushString) && !hasUnregisteredAccount()) {
                 return;
             }
             boolean sendStat = false;
@@ -235,6 +239,17 @@ public class PushListenerController {
                         FileLog.d(tag + " " + loc_key);
                     }
                     switch (loc_key) {
+                        case "MESSAGE_WALLET_TONCONNECT_REQUEST":
+                        case "MESSAGE_WALLET_TONCONNECT_REQUEST_DAPP": {
+                            JSONArray args = json.optJSONArray("loc_args");
+                            String dapp = "MESSAGE_WALLET_TONCONNECT_REQUEST_DAPP".equals(loc_key) && args != null
+                                    ? args.optString(1, null) : null;
+                            NotificationsController.getInstance(currentAccount).showTonConnectNotification(dapp, time);
+                            ConnectionsManager.onInternalPushReceived(currentAccount);
+                            ConnectionsManager.getInstance(currentAccount).resumeNetworkMaybe();
+                            countDownLatch.countDown();
+                            return;
+                        }
                         case "DC_UPDATE": {
                             int dc = custom.getInt("dc");
                             String addr = custom.getString("addr");
@@ -569,6 +584,22 @@ public class PushListenerController {
                                         case "MESSAGE_RECURRING_PAY": {
                                             messageText = LocaleController.formatString("NotificationMessageRecurringPay", R.string.NotificationMessageRecurringPay, args[0], args[1]);
                                             message1 = getString(R.string.PaymentInvoice);
+                                            break;
+                                        }
+                                        case "MESSAGE_GRAM_TRANSFER":
+                                        case "MESSAGE_GRAM_TRANSFER_COMMENT":
+                                        case "MESSAGE_GRAM_TRANSFER_UNKNOWN":
+                                        case "MESSAGE_GRAM_TRANSFER_UNKNOWN_COMMENT": {
+                                            boolean unknown = loc_key.startsWith("MESSAGE_GRAM_TRANSFER_UNKNOWN");
+                                            boolean comment = loc_key.endsWith("_COMMENT");
+                                            if (args == null || args.length < (comment ? 3 : 2)) {
+                                                break;
+                                            }
+                                            int stringId = unknown
+                                                    ? (comment ? R.string.NotificationGramTransferUnknownComment : R.string.NotificationGramTransferUnknown)
+                                                    : (comment ? R.string.NotificationGramTransferComment : R.string.NotificationGramTransfer);
+                                            messageText = LocaleController.formatString(stringId, (Object[]) args);
+                                            message1 = messageText;
                                             break;
                                         }
                                         case "MESSAGE_TEXT":
@@ -1427,8 +1458,9 @@ public class PushListenerController {
                                     FileLog.d(tag + " received message notification " + loc_key + " for dialogId = " + dialogId + " mid = " + msg_id);
                                 }
                                 if (messageText != null) {
+                                    boolean isStoryReaction = loc_key.equals("REACT_STORY") || loc_key.equals("REACT_STORY_HIDDEN");
                                     TLRPC.TL_message messageOwner = new TLRPC.TL_message();
-                                    if (loc_key.startsWith("REACT_STORY") && msg_id > 0) {
+                                    if (isStoryReaction && msg_id > 0) {
                                         msg_id = -msg_id;
                                     }
                                     messageOwner.id = msg_id;
@@ -1475,7 +1507,7 @@ public class PushListenerController {
                                         messageObject.messageOwner.reply_to.forum_topic = true;
                                         messageObject.messageOwner.reply_to.reply_to_top_id = topicId;
                                     }
-                                    messageObject.isStoryReactionPush = loc_key.startsWith("REACT_STORY");
+                                    messageObject.isStoryReactionPush = isStoryReaction;
                                     messageObject.isReactionPush = !messageObject.isStoryReactionPush && (loc_key.startsWith("REACT_") || loc_key.startsWith("CHAT_REACT_"));
                                     messageObject.isStoryPush = loc_key.equals("STORY_NOTEXT") || loc_key.equals("STORY_HIDDEN_AUTHOR");
                                     messageObject.isLiveStoryPush = loc_key.equals("STORY_LIVE");
@@ -1642,6 +1674,98 @@ public class PushListenerController {
             case "CHAT_REACT_GIF": {
                 return LocaleController.formatString(R.string.PushChatReactGif, args);
             }
+            case "REACT_PHOTO_SECRET": {
+                return LocaleController.formatString(R.string.PushReactPhotoSecret, args);
+            }
+            case "REACT_VIDEO_SECRET": {
+                return LocaleController.formatString(R.string.PushReactVideoSecret, args);
+            }
+            case "REACT_TODO_APPEND":
+            case "REACT_TODO_DONE": {
+                return LocaleController.formatString(R.string.PushReactTodoUpdate, args);
+            }
+            case "REACT_GAME_SCORE": {
+                return LocaleController.formatString(R.string.PushReactGameScore, args);
+            }
+            case "REACT_PAID_MEDIA": {
+                return LocaleController.formatString(R.string.PushReactPaidMedia, args);
+            }
+            case "REACT_STORY_MENTION": {
+                return LocaleController.formatString(R.string.PushReactStoryMention, args);
+            }
+            case "REACT_GIVEAWAY_STARS": {
+                return LocaleController.formatString(R.string.NotificationReactGiveaway, args);
+            }
+            case "REACT_GIFTCODE": {
+                return LocaleController.formatString(R.string.PushReactGiftCode, args);
+            }
+            case "REACT_THEME":
+            case "REACT_GIFT_THEME":
+            case "REACT_NOTHEME": {
+                return LocaleController.formatString(R.string.PushReactThemeChange, args);
+            }
+            case "REACT_WALLPAPER": {
+                return LocaleController.formatString(R.string.PushReactWallpaper, args);
+            }
+            case "REACT_SAME_WALLPAPER": {
+                return LocaleController.formatString(R.string.PushReactSameWallpaper, args);
+            }
+            case "REACT_SUGGEST_USERPIC": {
+                return LocaleController.formatString(R.string.PushReactSuggestUserpic, args);
+            }
+            case "REACT_SUGGEST_BIRTHDAY": {
+                return LocaleController.formatString(R.string.PushReactSuggestBirthday, args);
+            }
+            case "REACT_RECURRING_PAY": {
+                return LocaleController.formatString(R.string.PushReactRecurringPay, args);
+            }
+            case "REACT_STARGIFT": {
+                return LocaleController.formatString(R.string.PushReactStarGift, args);
+            }
+            case "REACT_UNIQUE_STARGIFT": {
+                return LocaleController.formatString(R.string.PushReactUniqueStarGift, args);
+            }
+            case "REACT_STARGIFT_UPGRADE": {
+                return LocaleController.formatString(R.string.PushReactStarGiftUpgrade, args);
+            }
+            case "REACT_STARGIFT_PREPAID_UPGRADE": {
+                return LocaleController.formatString(R.string.PushReactStarGiftPrepaidUpgrade, args);
+            }
+            case "REACT_STARGIFT_UNPACK_UPGRADE": {
+                return LocaleController.formatString(R.string.PushReactStarGiftUnpackUpgrade, args);
+            }
+            case "REACT_GRAM_TRANSFER": {
+                return LocaleController.formatString(R.string.PushReactGramTransfer, args);
+            }
+            case "REACT_GRAM_TRANSFER_COMMENT": {
+                return LocaleController.formatString(R.string.PushReactGramTransferComment, args);
+            }
+            case "REACT_WALLET_TONCONNECT_REQUEST": {
+                return LocaleController.formatString(R.string.PushReactWalletTonConnectRequest, args);
+            }
+            case "REACT_PROXIMITY": {
+                return LocaleController.formatString(R.string.PushReactProximity, args);
+            }
+            case "REACT_SCREENSHOT": {
+                return LocaleController.formatString(R.string.PushReactScreenshot, args);
+            }
+            case "CHAT_REACT_GAME_SCORE": {
+                return LocaleController.formatString(R.string.PushChatReactGameScore, args);
+            }
+            case "CHAT_REACT_STORY": {
+                return LocaleController.formatString(R.string.PushChatReactStory, args);
+            }
+            case "CHAT_REACT_THEME":
+            case "CHAT_REACT_NOTHEME": {
+                return LocaleController.formatString(R.string.PushChatReactThemeChange, args);
+            }
+            case "CHAT_REACT_POLL_APPEND": {
+                return LocaleController.formatString(R.string.PushChatReactPollUpdate, args);
+            }
+            case "CHAT_REACT_TODO_APPEND":
+            case "CHAT_REACT_TODO_DONE": {
+                return LocaleController.formatString(R.string.PushChatReactTodoUpdate, args);
+            }
             /* stories */
             case "REACT_STORY": {
                 return LocaleController.formatString(R.string.PushReactStory, args);
@@ -1666,10 +1790,33 @@ public class PushListenerController {
     @Keep
     public interface IPushListenerServiceProvider {
         boolean hasServices();
+        boolean needsPushToken();
         String getLogTitle();
         void onRequestPushToken();
         @PushType
         int getPushType();
+    }
+
+    private static boolean hasUnregisteredAccount() {
+        for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
+            UserConfig userConfig = UserConfig.getInstance(a);
+            if (userConfig.isClientActivated() && !userConfig.registeredForPush) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isUnifiedPushActive() {
+        if (SharedConfig.disableUnifiedPush) {
+            return false;
+        }
+        try {
+            IPushListenerServiceProvider provider = ApplicationLoader.getPushProvider();
+            return provider instanceof UnifiedPushListenerServiceProvider && provider.hasServices() && !provider.needsPushToken() && UnifiedPushService.isRegistrationFresh();
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     public final static class GooglePushListenerServiceProvider implements IPushListenerServiceProvider {
@@ -1680,12 +1827,18 @@ public class PushListenerController {
         private GooglePushListenerServiceProvider() {}
 
         @Override
+        public boolean needsPushToken() {
+            return TextUtils.isEmpty(SharedConfig.pushString) || hasUnregisteredAccount();
+        }
+
+        @Override
         public String getLogTitle() {
             return "Google Play Services";
         }
 
         @Override
         public int getPushType() {
+            // DevGram: FCM-токен уходит через наш rewrite-шлюз как SIMPLE, а не напрямую в Firebase
             return PUSH_TYPE_SIMPLE;
         }
 
@@ -1730,6 +1883,7 @@ public class PushListenerController {
 
         @Override
         public boolean hasServices() {
+        	return false;/*
             if (hasServices == null) {
                 try {
                     int resultCode = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(ApplicationLoader.applicationContext);
@@ -1739,7 +1893,7 @@ public class PushListenerController {
                     hasServices = false;
                 }
             }
-            return hasServices;
+            return hasServices;*/
         }
     }
     public final static class UnifiedPushListenerServiceProvider implements IPushListenerServiceProvider {
@@ -1751,6 +1905,21 @@ public class PushListenerController {
         @Override
         public boolean hasServices() {
             return !UnifiedPush.getDistributors(ApplicationLoader.applicationContext).isEmpty();
+        }
+
+        @Override
+        public boolean needsPushToken() {
+            if (SharedConfig.disableUnifiedPush) {
+                return false;
+            }
+            try {
+                if (UnifiedPush.getAckDistributor(ApplicationLoader.applicationContext) == null) {
+                    return true;
+                }
+            } catch (Throwable e) {
+                return true;
+            }
+            return TextUtils.isEmpty(SharedConfig.pushString) || hasUnregisteredAccount();
         }
 
         @Override
@@ -1790,8 +1959,9 @@ public class PushListenerController {
                         UnifiedPush.register(
                                 ApplicationLoader.applicationContext,
                                 "default",
-                                "DevGram Simple Push",
+                                "Telegram Simple Push",
                                 null);
+                        UnifiedPushService.awaitRegistrationAnswer();
                     } catch (Throwable e) {
                         FileLog.e(e);
                     }

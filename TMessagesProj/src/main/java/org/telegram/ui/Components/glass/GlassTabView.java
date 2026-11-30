@@ -35,12 +35,14 @@ import org.telegram.messenger.MediaDataController;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.R;
 import org.telegram.messenger.UserConfig;
+import org.telegram.messenger.devgram.icons.IconManager;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.AnimatedTextView;
 import org.telegram.ui.Components.AvatarDrawable;
 import org.telegram.ui.Components.BackupImageView;
 import org.telegram.ui.Components.CubicBezierInterpolator;
+import org.telegram.ui.Components.CrossfadeDrawable;
 import org.telegram.ui.Components.DevGramMaterial3;
 import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.Premium.PremiumGradient;
@@ -55,9 +57,71 @@ import me.vkryl.android.animator.FactorAnimator;
 
 public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, FactorAnimator.Target {
     private static boolean material3Navigation() {
-        return DevGramMaterial3.enabled() && MessagesController.getGlobalMainSettings()
-                .getBoolean("dg_md3_bottomnav", false);
+        // DevGram: iOS-режим использует ту же геометрию элементов таб-бара (64dp),
+        // что и MD3-навигация — см. DevGramMaterial3.iosNavigation()/mainTabsHeightDp().
+        return DevGramMaterial3.navigationEnabled() || DevGramMaterial3.iosNavigation();
     }
+    /** Нижняя панель без подписей: только иконки по центру. */
+    public static boolean hideLabels() {
+        return org.telegram.messenger.MessagesController.getGlobalMainSettings().getBoolean("dg_hideNavLabels", false);
+    }
+
+    private static float iconTopDp() {
+        if (material3Navigation()) {
+            return hideLabels() ? (DevGramMaterial3.mainTabsHeightDp() - 32) / 2f + 4 : 10;
+        }
+        return hideLabels() ? 12 : 4;
+    }
+
+    private void applyLabelVisibility() {
+        if (hideLabels()) {
+            textView.setVisibility(GONE);
+            setContentDescription(textView.getText());
+        }
+    }
+
+    // Material 3: размер индикатора и цвет анимируются пружиной
+    private float indicatorSizeProgress, colorProgress;
+    private androidx.dynamicanimation.animation.SpringAnimation indicatorSizeSpring, colorSpring;
+    private static final androidx.dynamicanimation.animation.FloatPropertyCompat<GlassTabView> INDICATOR_SIZE_PROGRESS = new androidx.dynamicanimation.animation.FloatPropertyCompat<GlassTabView>("indicatorSizeProgress") {
+        @Override
+        public float getValue(GlassTabView view) {
+            return view.indicatorSizeProgress;
+        }
+
+        @Override
+        public void setValue(GlassTabView view, float value) {
+            view.indicatorSizeProgress = value;
+            view.invalidate();
+        }
+    };
+    private static final androidx.dynamicanimation.animation.FloatPropertyCompat<GlassTabView> COLOR_PROGRESS = new androidx.dynamicanimation.animation.FloatPropertyCompat<GlassTabView>("colorProgress") {
+        @Override
+        public float getValue(GlassTabView view) {
+            return view.colorProgress;
+        }
+
+        @Override
+        public void setValue(GlassTabView view, float value) {
+            view.colorProgress = value;
+            view.updateColors();
+            view.invalidate();
+        }
+    };
+
+    private boolean useSprings() {
+        if (!material3Navigation()) {
+            return false;
+        }
+        if (indicatorSizeSpring == null) {
+            indicatorSizeSpring = new androidx.dynamicanimation.animation.SpringAnimation(this, INDICATOR_SIZE_PROGRESS).setMinimumVisibleChange(0.01f)
+                .setSpring(new androidx.dynamicanimation.animation.SpringForce(0f).setDampingRatio(0.8f).setStiffness(380f));
+            colorSpring = new androidx.dynamicanimation.animation.SpringAnimation(this, COLOR_PROGRESS).setMinimumVisibleChange(0.01f)
+                .setSpring(new androidx.dynamicanimation.animation.SpringForce(0f).setDampingRatio(1f).setStiffness(1600f));
+        }
+        return true;
+    }
+
     private final TextView textView;
     private final RLottieImageView imageView;
     private BackupImageView backupImageView;
@@ -155,22 +219,24 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     @Override
     protected void dispatchDraw(@NonNull Canvas canvas) {
         final float viewWidth = hasVisualWidth ? visualWidth : getWidth();
-        final float selectedFactor = hasGestureSelectedOverride ? gestureSelectedOverride : isSelectedAnimator.getFloatValue();
+        final boolean springs = !hasGestureSelectedOverride && useSprings();
+        final float selectedFactor = hasGestureSelectedOverride ? gestureSelectedOverride : springs ? indicatorSizeProgress : isSelectedAnimator.getFloatValue();
         if (selectedFactor > 0 && !skipDrawSelector) {
-            final float alpha = AnimatorUtils.DECELERATE_INTERPOLATOR.getInterpolation(selectedFactor);
+            final float alpha = springs ? MathUtils.clamp(selectedFactor, 0, 1) : AnimatorUtils.DECELERATE_INTERPOLATOR.getInterpolation(selectedFactor);
 
             boolean md3 = material3Navigation();
             paintCounterBackground.setColor(Theme.multAlpha(colorSelected, (md3 ? 0.125f : 0.09f) * alpha));
             if (md3) {
-                float width = Math.min(dp(56), Math.max(0, viewWidth - dp(8)));
+                float width = Math.min(dp(56), Math.max(0, viewWidth - dp(8))) * (springs ? Math.max(0, selectedFactor) : 1f);
                 float height = Math.min(dp(32), getHeight());
                 float left = (viewWidth - width) / 2f;
-                tmpRectF.set(left, dp(6), left + width, dp(6) + height);
+                float top = hideLabels() ? (getHeight() - height) / 2f : dp(6);
+                tmpRectF.set(left, top, left + width, top + height);
             } else {
                 tmpRectF.set(0, 0, viewWidth, getHeight());
             }
             final float r = Math.min(tmpRectF.width(), tmpRectF.height()) / 2f;
-            final float sx = lerp(md3 ? 0.4f : 0.6f, 1, selectedFactor) * MathUtils.clamp(attachScale, 0, 1);
+            final float sx = (springs ? 1f : lerp(md3 ? 0.4f : 0.6f, 1, selectedFactor)) * MathUtils.clamp(attachScale, 0, 1);
             final float sy = (md3 ? 1f : sx);
             canvas.save();
             canvas.scale(sx, sy, tmpRectF.centerX(), tmpRectF.centerY());
@@ -191,7 +257,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
 
             final float gap = dpf2(1.33f);
             final float cx = viewWidth / 2f + dpf2(11);
-            final float cy = dpf2(material3Navigation() ? 16 : 10);
+            final float cy = dpf2(iconTopDp() + 6);
             final float height = dpf2(16);
             final float width = Math.max(height, counter.getCurrentWidth() + dp(8));
             final float rOuter = dpf2(9.333f);
@@ -234,7 +300,11 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
 
     private Drawable premiumStarDrawable;
 
+    private String counterText;
+    public String counterText() { return counterText; }
+
     public void setCounter(String text, boolean isError, boolean animated) {
+        counterText = text;
         counter.setText(text, animated);
         isHasCounterAnimator.setValue(!TextUtils.isEmpty(text), animated);
         isHasCounterErrorAnimator.setValue(isError, animated);
@@ -245,11 +315,23 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     }
 
     public void setSelected(boolean selected, boolean animated) {
-        if (material3Navigation()) {
-            isSelectedAnimator.setDuration(500L);
-            isSelectedAnimator.setInterpolator(CubicBezierInterpolator.Emphasized);
+        if (useSprings()) {
+            isSelectedAnimator.setValue(selected, false);
+            final float target = selected ? 1f : 0f;
+            if (animated) {
+                indicatorSizeSpring.animateToFinalPosition(target);
+                colorSpring.animateToFinalPosition(target);
+            } else {
+                indicatorSizeSpring.cancel();
+                colorSpring.cancel();
+                indicatorSizeProgress = target;
+                colorProgress = target;
+                updateColors();
+            }
+            invalidate();
+        } else {
+            isSelectedAnimator.setValue(selected, animated);
         }
-        isSelectedAnimator.setValue(selected, animated);
         checkPlayAnimation(animated);
 
         textView.setTypeface(selected ? AndroidUtilities.getTypeface(AndroidUtilities.TYPEFACE_ROBOTO_EXTRA_BOLD) : AndroidUtilities.bold());
@@ -270,10 +352,16 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     private boolean needUpdateBackupViewColor;
 
     private void updateColors() {
-        final int color = ColorUtils.blendARGB(colorDefault, colorSelected, isSelectedAnimator.getFloatValue());
-        final int colorText = ColorUtils.blendARGB(colorDefault, colorSelectedText, isSelectedAnimator.getFloatValue());
+        final float factor = indicatorSizeSpring != null && material3Navigation() ? MathUtils.clamp(colorProgress, 0, 1) : isSelectedAnimator.getFloatValue();
+        final int color = ColorUtils.blendARGB(colorDefault, colorSelected, factor);
+        final int colorText = ColorUtils.blendARGB(colorDefault, colorSelectedText, factor);
 
         final PorterDuffColorFilter filter = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
+        if (staticIconDrawable != null) {
+            staticIconOutline.setColorFilter(filter);
+            staticIconFilled.setColorFilter(filter);
+            staticIconDrawable.setProgress(MathUtils.clamp(factor, 0f, 1f));
+        }
         if (backupImageView != null && needUpdateBackupViewColor) {
             backupImageView.setColorFilter(filter);
             backupImageView.invalidate();
@@ -294,6 +382,9 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     private boolean lastIsSelected;
     private int lastIconAnimationRaw;
     private long lastBotIconId;
+    private CrossfadeDrawable staticIconDrawable;
+    private Drawable staticIconOutline, staticIconFilled;
+    private long staticIconGeneration = -1;
 
     private void checkPlayAnimation(boolean animated) {
         final boolean isSelected = isSelectedAnimator.getValue();
@@ -327,6 +418,24 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         if (tabAnimation == null) {
             return;
         }
+
+        // Server reference: custom/base packs replace the main navigation Lottie icons.
+        if (!IconManager.INSTANCE.isBasePackOnly("base.default") && tabAnimation.iconDrawableOutline != 0) {
+            long generation = IconManager.INSTANCE.revision();
+            if (staticIconDrawable == null || lastIconAnimationRaw != tabAnimation.iconDrawableFilled || staticIconGeneration != generation) {
+                staticIconGeneration = generation;
+                lastIconAnimationRaw = tabAnimation.iconDrawableFilled;
+                staticIconOutline = getContext().getDrawable(tabAnimation.iconDrawableOutline).mutate();
+                staticIconFilled = getContext().getDrawable(tabAnimation.iconDrawableFilled).mutate();
+                staticIconDrawable = new CrossfadeDrawable(staticIconOutline, staticIconFilled);
+                imageView.clearAnimationDrawable();
+                imageView.setImageDrawable(staticIconDrawable);
+            }
+            updateColors();
+            return;
+        }
+        staticIconDrawable = null;
+        staticIconOutline = staticIconFilled = null;
 
         if (tabAnimation.iconStatic != -1) {
             imageView.setImageResource(tabAnimation.iconStatic);
@@ -421,9 +530,9 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         tab.tabAnimation = tabAnimation;
         tab.textView.setText(LocaleController.getString(stringRes));
         tab.checkPlayAnimation(false);
-        tab.imageView.setLayoutParams(LayoutHelper.createFrame(24, 24, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 4, 0, 0));
+        tab.imageView.setLayoutParams(LayoutHelper.createFrame(24, 24, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, iconTopDp(), 0, 0));
+        tab.applyLabelVisibility();
         if (material3Navigation()) {
-            tab.imageView.setLayoutParams(LayoutHelper.createFrame(24, 24, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 10, 0, 0));
             tab.textView.setIncludeFontPadding(false);
             tab.textView.setLetterSpacing(0.04166667f);
             tab.textView.setLayoutParams(LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 16, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 42, 0, 0));
@@ -448,9 +557,9 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         backupImageView.setRoundRadius(dp(11));
         tab.backupImageView = backupImageView;
 
-        tab.addView(backupImageView, LayoutHelper.createFrame(22, 22, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 5, 0, 0));
+        tab.addView(backupImageView, LayoutHelper.createFrame(22, 22, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, iconTopDp() + 1, 0, 0));
+        tab.applyLabelVisibility();
         if (material3Navigation()) {
-            backupImageView.setLayoutParams(LayoutHelper.createFrame(22, 22, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 11, 0, 0));
             tab.textView.setIncludeFontPadding(false);
             tab.textView.setLetterSpacing(0.04166667f);
             tab.textView.setLayoutParams(LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, 16, Gravity.CENTER_HORIZONTAL | Gravity.TOP, 0, 42, 0, 0));
@@ -463,6 +572,11 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     }
 
     public void updateUserAvatar(int currentAccount) {
+        // DevGram: в iOS-режиме бывший таб профиля — обычный иконочный таб (createMainTab),
+        // без backupImageView (он есть только у createAvatar) — молча выходим.
+        if (backupImageView == null) {
+            return;
+        }
         TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(UserConfig.getInstance(currentAccount).getClientUserId());
         AvatarDrawable avatarDrawable = new AvatarDrawable(user);
         backupImageView.setForUserOrChat(user, avatarDrawable);
@@ -573,10 +687,10 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
     }
 
     public enum TabAnimation {
-        CONTACTS(R.raw.tab_contacts),
-        CALLS(R.raw.tab_calls),
-        CHATS(R.raw.tab_chats),
-        SETTINGS(R.raw.tab_settings),
+        CONTACTS(R.raw.tab_contacts, R.drawable.tabs_contact_active_24, R.drawable.tabs_contacts_24, -1, -1),
+        CALLS(R.raw.tab_calls, R.drawable.tabs_calls_active_24, R.drawable.tabs_calls_24, -1, -1),
+        CHATS(R.raw.tab_chats, R.drawable.tabs_chats_active_24, R.drawable.tabs_chats_24, -1, -1),
+        SETTINGS(R.raw.tab_settings, R.drawable.filled_profile_settings, R.drawable.outline_profile_settings, -1, -1),
 
         CHECKLIST(R.raw.tab_checklist, R.raw.tab_checklist_reverse),
         COLORS(R.raw.tab_colors, R.raw.tab_colors_reverse),
@@ -588,12 +702,15 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         EMOJI(R.raw.tab_emoji, R.raw.tab_emoji_reverse),
         MODELS(R.raw.tab_models, R.raw.tab_models_reverse),
         MUSIC(R.raw.tab_music, R.raw.tab_music_reverse),
+        STORIES_SAVED(R.raw.tab_gallery, R.raw.tab_gallery_reverse),
+        STORIES_ARCHIVE(R.raw.tab_gallery, R.raw.tab_gallery_reverse),
         POLL(R.raw.tab_poll, R.raw.tab_poll_reverse),
         SYMBOLS(R.raw.tab_symbols, R.raw.tab_symbols_reverse),
         REPLIES(R.raw.tab_reply, R.raw.tab_reply_reverse),
         WALLET(R.raw.tab_wallet, R.raw.tab_wallet_reverse),
         LINK(TabAnimationType.STATIC, R.drawable.tabs_link_24),
         ARTICLE(R.raw.tab_article, R.raw.tab_article_reverse),
+        GRAM(R.raw.gram, R.raw.gram_reverse),
 
         BOOSTS(R.raw.boosts, 25, 49),
         MONETIZATION(R.raw.monetize, 19, 45);
@@ -601,17 +718,25 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         public final @RawRes int iconToFilled;
         public final @RawRes int iconToOutline;
         public final @DrawableRes int iconStatic;
+        public final @DrawableRes int iconDrawableFilled, iconDrawableOutline;
         public final int endFrameMid, endFrameEnd;
 
         TabAnimation(int iconRes, int endFrameMid, int endFrameEnd) {
+            this(iconRes, 0, 0, endFrameMid, endFrameEnd);
+        }
+
+        TabAnimation(int iconRes, int filled, int outline, int endFrameMid, int endFrameEnd) {
             this.iconToFilled = iconRes;
             this.iconToOutline = iconRes;
+            this.iconDrawableFilled = filled;
+            this.iconDrawableOutline = outline;
             this.endFrameMid = endFrameMid;
             this.endFrameEnd = endFrameEnd;
             this.iconStatic = -1;
         }
 
         TabAnimation(TabAnimationType type, int icon) {
+            this.iconDrawableFilled = this.iconDrawableOutline = 0;
             if (type == TabAnimationType.LOTTIE) {
                 this.iconToFilled = icon;
                 this.iconToOutline = icon;
@@ -626,14 +751,11 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         }
 
         TabAnimation(int iconRes) {
-            this.iconToFilled = iconRes;
-            this.iconToOutline = iconRes;
-            this.endFrameMid = -1;
-            this.endFrameEnd = -1;
-            this.iconStatic = -1;
+            this(iconRes, 0, 0, -1, -1);
         }
 
         TabAnimation(int iconToFilled, int iconToOutline) {
+            this.iconDrawableFilled = this.iconDrawableOutline = 0;
             this.iconToFilled = iconToFilled;
             this.iconToOutline = iconToOutline;
             this.endFrameMid = -1;
@@ -647,6 +769,7 @@ public class GlassTabView extends FrameLayout implements MainTabsLayout.Tab, Fac
         tabAnimationBot = null;
         lastIconAnimationRaw = 0;
         lastBotIconId = 0;
+        staticIconDrawable = null;
         imageView.clearAnimationDrawable();
         checkPlayAnimation(false);
     }

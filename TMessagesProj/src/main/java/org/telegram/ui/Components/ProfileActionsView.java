@@ -19,7 +19,9 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.RenderNode;
 import android.graphics.Shader;
+import android.content.res.ColorStateList;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.Layout;
@@ -38,12 +40,15 @@ import androidx.annotation.RawRes;
 import androidx.annotation.StringRes;
 import androidx.core.graphics.ColorUtils;
 import androidx.core.math.MathUtils;
+import androidx.dynamicanimation.animation.FloatPropertyCompat;
+import androidx.dynamicanimation.animation.SpringAnimation;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.BuildConfig;
 import org.telegram.messenger.R;
 import org.telegram.messenger.SharedConfig;
 import org.telegram.messenger.Utilities;
+import org.telegram.messenger.devgram.utils.ui.ProfileActionsUiHelper;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Cells.ChatMessageCell;
 import org.telegram.ui.ProfileActivity;
@@ -55,8 +60,35 @@ import java.util.Set;
 
 @SuppressLint("ViewConstructor")
 public class ProfileActionsView extends View {
+    public int devgramShape;
+    public org.json.JSONObject devgramHeaderConfig;
+    private void devgramTransformContent(Canvas canvas,float x,float y){
+        if(devgramHeaderConfig==null)return;
+        if(devgramHeaderConfig.optInt("vertical_actions")==1)canvas.rotate(90,x,y);
+        float sx=devgramHeaderConfig.optInt("actions_content_scale_x",100)/100f,sy=devgramHeaderConfig.optInt("actions_content_scale_y",100)/100f;
+        if(devgramHeaderConfig.optInt("actions_plain_content")==1){float px=1,py=1;View view=this;for(int i=0;view!=null&&i<6;i++){px*=view.getScaleX();py*=view.getScaleY();view=view.getParent() instanceof View?(View)view.getParent():null;}if(Math.abs(px)>.001f)sx/=px;if(Math.abs(py)>.001f)sy/=py;}
+        canvas.scale(sx,sy,x,y);
+    }
+    public DevGramProfileSurfaces devgramSurfaces;
+    public boolean devgramCustomSurface;
+
+    private static final FloatPropertyCompat<Action> PRESS_PROGRESS = new FloatPropertyCompat<Action>("pressProgress") {
+        @Override
+        public float getValue(Action action) {
+            return action.pressProgress;
+        }
+
+        @Override
+        public void setValue(Action action, float value) {
+            action.setPressProgress(value);
+        }
+    };
 
     private final List<Action> actions = new ArrayList<>();
+    private DevGramSwiftgramProfileIcons swiftgramIcons;
+    // DevGram: кнопки в стиле Material 3 — пилюля с иконкой и подпись под ней
+    private final boolean material3;
+    private final Paint containerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint paint = new Paint();
     private final Paint shaderPaint = new Paint();
     private float layoutHeight; // DevGram: высота ряда с последней раскладки (для круглого радиуса)
@@ -109,6 +141,10 @@ public class ProfileActionsView extends View {
     public static final int KEY_EDIT_INFO = 16;
     public static final int KEY_SETTINGS = 17;
     public static final int KEY_MORE = 18; // DevGram: «...» в ряду (iOS-профиль)
+    public static final int KEY_PROFILE_LIKE = 19;
+    private int profileLikes=-1;
+    private boolean profileLiked,profileLikeBusy;
+    private final ColorFilter profileLikeColor=new PorterDuffColorFilter(0xffed668d,PorterDuff.Mode.SRC_IN);
 
     private boolean isApplying;
     private boolean isNotificationsEnabled;
@@ -127,13 +163,26 @@ public class ProfileActionsView extends View {
 
     public boolean myProfile;
 
+    private final Theme.ResourcesProvider resourcesProvider;
+
+    private int devgramActionContentColor(int fallback) {
+        return resourcesProvider instanceof DevGramProfilePalette.Provider
+                ? ((DevGramProfilePalette.Provider) resourcesProvider).actionContentColor(fallback) : fallback;
+    }
+
     public ProfileActionsView(Context context, int targetHeight) {
+        this(context, targetHeight, null);
+    }
+
+    public ProfileActionsView(Context context, int targetHeight, Theme.ResourcesProvider resourcesProvider) {
         super(context);
+        this.resourcesProvider = resourcesProvider;
 
         paint.setColor(Color.BLACK);
         paint.setAlpha(40);
 
-        xpadding = dpf2(14);
+        material3 = ProfileActionsUiHelper.isMaterial3Style();
+        xpadding = org.telegram.messenger.DevGramSwiftgramDesign.section("profiles") ? dpf2(16) : material3 ? ProfileActionsUiHelper.getSidePadding() : dpf2(14);
         ypadding = dpf2(12);
         top = dpf2(8);
         textPadding = dpf2(4);
@@ -202,12 +251,12 @@ public class ProfileActionsView extends View {
         int w = getMeasuredWidth();
         if (w <= 0) return;
 
-        float betweenPadding = xpadding / 2f;
+        float betweenPadding = getGap();
         float width = (w - betweenPadding * Math.max(0, activeCount - 1) - xpadding * 2f) / Math.max(1, activeCount);
 
         this.radialGradient = new RadialGradient(
                 width / 2f,
-                targetHeight / 2f,
+                (material3 ? ProfileActionsUiHelper.getContainerHeight() : targetHeight) / 2f,
                 hasColorById ? width * 0.65f : 1f,
                 Theme.multAlpha(color, 0.8f),
                 color,
@@ -230,9 +279,17 @@ public class ProfileActionsView extends View {
         invalidate();
     }
 
+    private float getGap() {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("profiles")) return dpf2(8);
+        if (material3) {
+            return ProfileActionsUiHelper.getContainerGap(getMeasuredWidth() - xpadding * 2f, activeCount);
+        }
+        return xpadding / 2f;
+    }
+
     private float getItemWidth() {
         int w = getMeasuredWidth();
-        float betweenPadding = xpadding / 2f;
+        float betweenPadding = getGap();
         return (w - betweenPadding * (activeCount - 1) - xpadding * 2f) / activeCount;
     }
 
@@ -252,13 +309,13 @@ public class ProfileActionsView extends View {
             return;
         }
 
-        final float betweenPadding = xpadding / 2f;
+        final float betweenPadding = getGap();
         layoutHeight = height;
         // DevGram: iOS-профиль — кнопки-круги (квадрат + радиус в половину), ряд по центру
-        final boolean dgIos = org.telegram.messenger.DevGramConfig.iosProfile;
+        final boolean dgIos = (org.telegram.messenger.DevGramConfig.iosProfile && !material3 && !org.telegram.messenger.DevGramSwiftgramDesign.section("profiles"));
         float width = getItemWidth();
         float left = xpadding;
-        float r = getRoundRadius();
+        float r = devgramShape == 0 ? getRoundRadius() : dp(devgramShape == 1 ? 28 : devgramShape == 2 ? 12 : 40);
         if (dgIos && activeCount > 0) {
             width = height;
             r = height / 2f;
@@ -287,7 +344,7 @@ public class ProfileActionsView extends View {
             }
 
             action.updatePosition();
-            if (renderNode != null) {
+            if (renderNode != null && !material3) {
                 AndroidUtilities.rectTmp.set(action.rect);
                 AndroidUtilities.rectTmp.inset(
                     action.rect.width() / 2.0f * (1.0f - action.getScale()),
@@ -300,6 +357,11 @@ public class ProfileActionsView extends View {
         firstAction = newFirstAction;
         lastAction = newLastAction;
 
+        if (material3) {
+            drawMaterial3(canvas, height);
+            return;
+        }
+
         float fraction = Utilities.clamp01(height / targetHeight);
         float alphaFraction1 = Utilities.clamp01((fraction - 0.2f) / 0.8f);
         if (alphaFraction1 <= 0f) {
@@ -307,6 +369,7 @@ public class ProfileActionsView extends View {
         }
 
         if (!ignoreRect) {
+            if (org.telegram.messenger.DevGramSwiftgramDesign.section("profiles") && !hasColorById && !devgramCustomSurface) paint.setColor(Theme.getColor(Theme.key_windowBackgroundWhite));
             for (int i = 0; i < c; i++) {
                 Action action = actions.get(i);
                 if (!action.isDeleted) {
@@ -325,8 +388,8 @@ public class ProfileActionsView extends View {
                         paint.setShadowLayer(0, 0, 0, 0);
                     }
 
-                    canvas.drawRoundRect(AndroidUtilities.rectTmp, r, r, paint);
-                    if (radialGradient != null) {
+                    if(devgramCustomSurface&&devgramSurfaces!=null)devgramSurfaces.drawButtons(canvas,this,AndroidUtilities.rectTmp,r,action.getAlpha()*alphaFraction1,action);else canvas.drawRoundRect(AndroidUtilities.rectTmp, r, r, paint);
+                    if (radialGradient != null&&!devgramCustomSurface) {
                         int wasAlpha2 = shaderPaint.getAlpha();
                         shaderPaint.setAlpha((int) (action.getAlpha() * alphaFraction1 * wasAlpha2));
                         matrix.setTranslate(AndroidUtilities.rectTmp.left, AndroidUtilities.rectTmp.top);
@@ -349,8 +412,149 @@ public class ProfileActionsView extends View {
         }
     }
 
+    private void drawMaterial3(Canvas canvas, float height) {
+        final float fraction = Utilities.clamp01(height / targetHeight);
+        final float labelWidth = getItemWidth() + getGap();
+        final int c = actions.size();
+        for (int i = 0; i < c; i++) {
+            Action action = actions.get(i);
+            if (!action.isDeleted) {
+                action.updateMaterial3Layout(fraction);
+                if (renderNode != null) {
+                    AndroidUtilities.rectTmp.set(action.containerInView);
+                    AndroidUtilities.rectTmp.inset(-1, -1);
+                    clipPath.addRoundRect(AndroidUtilities.rectTmp, action.containerRadiusInView + 1, action.containerRadiusInView + 1, Path.Direction.CCW);
+                }
+            }
+        }
+        final float alphaFraction1 = Utilities.clamp01((fraction - 0.2f) / 0.8f);
+        if (alphaFraction1 <= 0f) {
+            return;
+        }
+
+        final boolean monet = !hasColorById && Theme.getActiveTheme().isMonet();
+        final float filledProgress = getFilledIconProgress(monet || isButtonColorLight());
+        final boolean dark = Theme.isCurrentThemeDark();
+        final int iconColor = devgramActionContentColor(ColorUtils.blendARGB(
+                monet ? org.telegram.messenger.devgram.utils.ui.MonetUtils.getOnSecondaryContainerColor(dark) : Theme.getColor(Theme.key_windowBackgroundWhiteBlueText),
+                Color.WHITE, filledProgress));
+        final int labelColor = devgramActionContentColor(hasColorById ? Color.WHITE : ColorUtils.blendARGB(Theme.getColor(Theme.key_profile_title), Color.WHITE, parentExpanded));
+        final int containerColor = monet
+                ? ColorUtils.blendARGB(org.telegram.messenger.devgram.utils.ui.MonetUtils.getSecondaryContainerColor(dark), paint.getColor(), filledProgress)
+                : paint.getColor();
+        final boolean gradient = !monet && radialGradient != null;
+
+        if (!ignoreRect) {
+            final int stateLayerColor = ProfileActionsUiHelper.getStateLayerColor(iconColor);
+            for (int i = 0; i < c; i++) {
+                Action action = actions.get(i);
+                if (action.isDeleted) continue;
+                final float alpha = action.getAlpha() * alphaFraction1;
+                final float r = devgramShape == 0 ? action.containerRadius : dp(devgramShape == 1 ? 28 : devgramShape == 2 ? 12 : 40);
+                canvas.save();
+                canvas.concat(action.layoutMatrix);
+                containerPaint.setColor(containerColor);
+                containerPaint.setAlpha((int) (Color.alpha(containerColor) * alpha * (gradient ? 0.1f : 1f)));
+                if(devgramCustomSurface&&devgramSurfaces!=null)devgramSurfaces.drawButtons(canvas,this,action.container,r,alpha,action);else canvas.drawRoundRect(action.container, r, r, containerPaint);
+                if (gradient&&!devgramCustomSurface) {
+                    int wasAlpha = shaderPaint.getAlpha();
+                    shaderPaint.setAlpha((int) (alpha * wasAlpha));
+                    matrix.setTranslate(action.container.left, action.container.top);
+                    radialGradient.setLocalMatrix(matrix);
+                    canvas.drawRoundRect(action.container, r, r, shaderPaint);
+                    shaderPaint.setAlpha(wasAlpha);
+                }
+                Drawable ripple = action.getRippleDrawable(stateLayerColor);
+                clipPathTmp.rewind();
+                clipPathTmp.addRoundRect(action.container, r, r, Path.Direction.CCW);
+                canvas.clipPath(clipPathTmp);
+                ripple.setBounds((int) action.container.left, (int) action.container.top, (int) Math.ceil(action.container.right), (int) Math.ceil(action.container.bottom));
+                ripple.draw(canvas);
+                canvas.restore();
+            }
+        }
+
+        drawRenderNode(canvas);
+
+        final float alphaFraction2 = Utilities.clamp01((fraction - 0.4f) / 0.6f);
+        if (alphaFraction2 <= 0f) {
+            return;
+        }
+        final float labelAlpha = ProfileActionsUiHelper.getLabelAlpha(fraction);
+        updateColorFilter(iconColor);
+        for (int i = 0; i < c; i++) {
+            Action action = actions.get(i);
+            if (action.isDeleted) continue;
+            final float alpha = action.getAlpha();
+            canvas.save();
+            canvas.concat(action.layoutMatrix);
+            devgramTransformContent(canvas,action.container.centerX(),action.container.centerY());
+            updateBounds(action);
+            if (labelAlpha > 0f) {
+                action.fitLabel(labelWidth);
+                final float cx = action.container.centerX();
+                final float ty = action.container.bottom + action.labelTopOffset;
+                canvas.save();
+                canvas.scale(action.textScale, action.textScale, cx, ty);
+                action.text.draw(canvas, cx - action.text.getWidth() / 2f, ty + action.text.getHeight() / 2f, labelColor, labelAlpha * alpha);
+                canvas.restore();
+            }
+            drawActionIcons(canvas, action, alphaFraction2 * alpha, filledProgress);
+            canvas.restore();
+            int contentSave=canvas.save();devgramTransformContent(canvas,action.rect.centerX(),action.rect.centerY());drawLoading(canvas, action, alphaFraction2 * alpha, iconColor);canvas.restoreToCount(contentSave);
+        }
+    }
+
+    private float getFilledIconProgress(boolean light) {
+        if (!light) {
+            return 1f;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return 0f;
+        }
+        return MathUtils.clamp((parentExpanded - 0.75f) / 0.25f, 0, 1);
+    }
+
+    private void updateColorFilter(int color) {
+        if (lastColorFilter == null || lastColorFilterColor != color) {
+            lastColorFilterColor = color;
+            lastColorFilter = new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
+        }
+    }
+
+    private void drawActionIcons(Canvas canvas, Action action, float alpha, float useFilledWhiteIcon) {
+        ColorFilter savedFilter=lastColorFilter;
+        if(action.key==KEY_PROFILE_LIKE&&profileLiked)lastColorFilter=profileLikeColor;
+        if (action.iconTranslationY != 0) {
+            canvas.translate(0, action.iconTranslationY);
+        }
+        if (action.iconScale != 1f) {
+            canvas.scale(action.iconScale, action.iconScale, action.bounds.centerX(), action.bounds.centerY());
+        }
+        if (isAnimatingCallAction && action.key == KEY_CALL) {
+            lastColorFilter=savedFilter;
+            return;
+        }
+        final float outlineAlpha = (1f - useFilledWhiteIcon) * alpha;
+        final float filledAlpha = useFilledWhiteIcon * alpha;
+        if (action.drawableAnimated != null) {
+            if (action.key == KEY_NOTIFICATION) {
+                drawActionDrawable(canvas, action.drawableOutline, outlineAlpha);
+                drawActionDrawable(canvas, action.drawableAnimated, filledAlpha);
+            } else {
+                drawActionDrawable(canvas, action.drawableAnimated, alpha);
+            }
+        } else {
+            drawActionDrawable(canvas, action.drawableOutline, outlineAlpha);
+            drawActionDrawable(canvas, action.drawableFilled, filledAlpha);
+        }
+        lastColorFilter=savedFilter;
+    }
+
+    private final Path clipPathTmp = new Path();
+
     private void drawRenderNode(Canvas canvas) {
-        if (renderNode == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !renderNode.hasDisplayList() || !canvas.isHardwareAccelerated()) {
+        if (devgramCustomSurface || renderNode == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !renderNode.hasDisplayList() || !canvas.isHardwareAccelerated()) {
             return;
         }
 
@@ -397,13 +601,21 @@ public class ProfileActionsView extends View {
     private void updateBounds(Action action) {
         final float cx = action.rect.centerX();
         final float cy = action.rect.centerY();
+        if (material3) {
+            // иконка по центру пилюли
+            final int size = ProfileActionsUiHelper.getIconSize();
+            final int l = (int) (cx - size / 2f);
+            final int t = (int) (top + (ProfileActionsUiHelper.getContainerHeight() - size) / 2f);
+            action.setBounds(l, t, l + size, t + size);
+            return;
+        }
 
         final int drawableSize = dp(24);
         final float drawableR = drawableSize * 0.5f;
 
         action.text.setMaxWidth(action.rect.width() - dp(2));
         action.textScale = action.text.getLineCount() >= 3 ? 0.75f : action.text.getLineCount() >= 2 ? 0.85f : 1.0f;
-        if (org.telegram.messenger.DevGramConfig.iosProfile) {
+        if ((org.telegram.messenger.DevGramConfig.iosProfile && !material3)) {
             // iOS-профиль: иконка по центру круга (без подписи)
             action.setBounds(
                 (int) (cx - drawableR),
@@ -426,7 +638,31 @@ public class ProfileActionsView extends View {
     private ColorFilter lastColorFilter;
 
     private void drawAction(Canvas canvas, Action action, float fraction, float alpha) {
+        if(action==null||action.isDeleted)return;
+        int save=canvas.save();devgramTransformContent(canvas,action.rect.centerX(),action.rect.centerY());
+        try{drawActionBody(canvas,action,fraction,alpha);}finally{canvas.restoreToCount(save);}
+    }
+    private void drawActionBody(Canvas canvas, Action action, float fraction, float alpha) {
         if (action == null || action.isDeleted) {
+            return;
+        }
+
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("profiles")) {
+            if (swiftgramIcons == null) swiftgramIcons = new DevGramSwiftgramProfileIcons(this);
+            int color = devgramActionContentColor(hasColorById || parentExpanded > .5f ? Color.WHITE : Theme.getColor(Theme.key_windowBackgroundWhiteBlueText));
+            alpha *= action.getAlpha();
+            canvas.save();
+            canvas.scale(fraction * action.getScale(), fraction * action.getScale(), action.rect.centerX(), action.rect.centerY());
+            canvas.clipRect(action.rect);
+            swiftgramIcons.draw(canvas, action.key, isNotificationsEnabled, profileLiked, action.rect.centerX(), action.rect.top + dp(1), color, alpha, action.swiftgramPlay);
+            action.swiftgramPlay = false;
+            // Keep the source's single-line label baseline; narrowing a StaticLayout
+            // here wraps long translations upward over the 40pt icon.
+            action.text.ellipsize(Math.max(1, action.rect.width() - dp(8)));
+            action.text.draw(canvas, action.rect.centerX() - action.text.getWidth() / 2f,
+                    action.rect.bottom - dp(9) - action.text.getHeight() / 2f, color, alpha);
+            canvas.restore();
+            drawLoading(canvas, action, alpha, color);
             return;
         }
 
@@ -436,11 +672,8 @@ public class ProfileActionsView extends View {
             useFilledWhiteIcon = 0f;
         }
 
-        final int textColor = ColorUtils.blendARGB(Color.BLACK, Color.WHITE, useFilledWhiteIcon);
-        if (lastColorFilter == null || lastColorFilterColor != textColor) {
-            lastColorFilterColor = textColor;
-            lastColorFilter = new PorterDuffColorFilter(textColor, PorterDuff.Mode.SRC_IN);
-        }
+        final int textColor = devgramActionContentColor(ColorUtils.blendARGB(Color.BLACK, Color.WHITE, useFilledWhiteIcon));
+        updateColorFilter(textColor);
 
         canvas.save();
         alpha *= action.getAlpha();
@@ -452,7 +685,7 @@ public class ProfileActionsView extends View {
 
         updateBounds(action);
 
-        if (!org.telegram.messenger.DevGramConfig.iosProfile) {
+        if (!(org.telegram.messenger.DevGramConfig.iosProfile && !material3)) {
             final float textY = action.bounds.bottom + action.bounds.top - action.text.getHeight() * action.textScale / 2.0f - dp(4.66f);
             canvas.save();
             canvas.scale(action.textScale, action.textScale, cx, textY + action.text.getHeight() * action.textScale / 2.0f);
@@ -460,31 +693,10 @@ public class ProfileActionsView extends View {
             canvas.restore();
         }
 
-        if (action.iconTranslationY != 0) {
-            canvas.translate(0, action.iconTranslationY);
-        }
-
-        if (action.iconScale != 1f) {
-            canvas.scale(action.iconScale, action.iconScale, action.bounds.centerX(), action.bounds.centerY());
-        }
-        if (!isAnimatingCallAction || action.key != KEY_CALL) {
-            final float outlineAlpha = (1f - useFilledWhiteIcon) * alpha;
-            final float filledAlpha = useFilledWhiteIcon * alpha;
-            if (action.drawableAnimated != null) {
-                if (action.key == KEY_NOTIFICATION) {
-                    drawActionDrawable(canvas, action.drawableOutline, outlineAlpha);
-                    drawActionDrawable(canvas, action.drawableAnimated, filledAlpha);
-                } else {
-                    drawActionDrawable(canvas, action.drawableAnimated, alpha);
-                }
-            } else {
-                drawActionDrawable(canvas, action.drawableOutline, outlineAlpha);
-                drawActionDrawable(canvas, action.drawableFilled, filledAlpha);
-            }
-        }
+        drawActionIcons(canvas, action, alpha, useFilledWhiteIcon);
 
         canvas.restore();
-        drawLoading(canvas, action, alpha);
+        drawLoading(canvas, action, alpha, textColor);
     }
 
     private void drawActionDrawable(Canvas canvas, Drawable drawable, float alpha) {
@@ -499,7 +711,7 @@ public class ProfileActionsView extends View {
         drawable.draw(canvas);
     }
 
-    private void drawLoading(Canvas canvas, Action action, float alpha) {
+    private void drawLoading(Canvas canvas, Action action, float alpha, int color) {
         if (action.stopDelay > 0 && System.currentTimeMillis() > action.stopDelay + action.startTime) {
             action.isLoading = false;
         }
@@ -509,10 +721,10 @@ public class ProfileActionsView extends View {
                 action.loadingDrawable = new LoadingDrawable();
                 action.loadingDrawable.setCallback(this);
                 action.loadingDrawable.setColors(
-                        Theme.multAlpha(Color.WHITE, .1f),
-                        Theme.multAlpha(Color.WHITE, .3f),
-                        Theme.multAlpha(Color.WHITE, .35f),
-                        Theme.multAlpha(Color.WHITE, .8f)
+                        Theme.multAlpha(color, .1f),
+                        Theme.multAlpha(color, .3f),
+                        Theme.multAlpha(color, .35f),
+                        Theme.multAlpha(color, .8f)
                 );
                 action.loadingDrawable.setAppearByGradient(true);
                 action.loadingDrawable.strokePaint.setStrokeWidth(dpf2(1.25f));
@@ -525,15 +737,21 @@ public class ProfileActionsView extends View {
         }
 
         if (action.loadingDrawable != null) {
-            action.loadingDrawable.setBounds(action.rect);
-            action.loadingDrawable.setRadii(getRoundRadius());
+            if (material3) {
+                action.loadingDrawable.setBounds(action.containerInView);
+                action.loadingDrawable.setRadii(action.containerRadiusInView);
+            } else {
+                action.loadingDrawable.setBounds(action.rect);
+                action.loadingDrawable.setRadii(getRoundRadius());
+            }
             action.loadingDrawable.setAlpha((int) (0xFF * alpha));
             action.loadingDrawable.draw(canvas);
         }
     }
 
     public float getRoundRadius() {
-        if (org.telegram.messenger.DevGramConfig.iosProfile && layoutHeight > 0) {
+        if (org.telegram.messenger.DevGramSwiftgramDesign.section("profiles")) return dp(16);
+        if ((org.telegram.messenger.DevGramConfig.iosProfile && !material3) && layoutHeight > 0) {
             return layoutHeight / 2f; // круглые кнопки
         }
         return dp(16);
@@ -563,7 +781,7 @@ public class ProfileActionsView extends View {
                     downX = x;
                     downY = y;
                     downTime = System.currentTimeMillis();
-                    hit.bounce.setPressed(true);
+                    hit.setPressed(true, x, y);
 //                    try {
 //                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_VIEW_SETTING);
 //                    } catch (Exception ignore) {}
@@ -573,13 +791,13 @@ public class ProfileActionsView extends View {
         } else if (eventAction == MotionEvent.ACTION_MOVE) {
             if (hit != null) {
                 if (Math.abs(x - downX) > 20 || Math.abs(y - downY) > 20) {
-                    hit.bounce.setPressed(false);
+                    hit.setPressed(false, x, y);
                     hit = null;
                 }
             }
         } else if (eventAction == MotionEvent.ACTION_UP || eventAction == MotionEvent.ACTION_CANCEL) {
             if (hit != null) {
-                hit.bounce.setPressed(false);
+                hit.setPressed(false, x, y);
                 if (eventAction == MotionEvent.ACTION_UP && hit.rect.contains(x, y)) {
                     if (System.currentTimeMillis() - downTime > 250) {
                         try {
@@ -591,7 +809,7 @@ public class ProfileActionsView extends View {
                         hit.isLoading = true;
                         invalidate();
                     }
-                    if (hit.supportsAnimate != 0) {
+                    if (hit.supportsAnimate != 0 && org.telegram.messenger.devgram.icons.IconManager.INSTANCE.isBasePackOnly("base.default")) {
                         hit.updateDrawable(true, hit.supportsAnimate);
                     }
                     hit.startTime = System.currentTimeMillis();
@@ -615,7 +833,15 @@ public class ProfileActionsView extends View {
 
     @Override
     protected boolean verifyDrawable(@NonNull Drawable who) {
-        return super.verifyDrawable(who) || who instanceof LoadingDrawable;
+        if (super.verifyDrawable(who) || who instanceof LoadingDrawable) {
+            return true;
+        }
+        for (int i = 0; i < actions.size(); i++) {
+            if (actions.get(i).rippleDrawable == who) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public void beginApplyingActions() {
@@ -670,6 +896,20 @@ public class ProfileActionsView extends View {
         final Action action = new Action(ActionButton.SETTINGS);
         action.key = KEY_SETTINGS;
         actions.add(action);
+    }
+
+    public void setProfileLikes(boolean visible,int count,boolean liked,boolean busy){
+        boolean changed=profileLikes!=count||profileLiked!=liked||profileLikeBusy!=busy;
+        profileLikes=count;profileLiked=liked;profileLikeBusy=busy;
+        set(KEY_PROFILE_LIKE,visible);
+        Action action=find(KEY_PROFILE_LIKE);
+        if(action!=null&&changed)updateProfileLike(action);
+        invalidate();
+    }
+    private void updateProfileLike(Action action){
+        action.setText(org.telegram.messenger.DevGramLocale.text("Лайки")+(profileLikes<0?"":" · "+profileLikes));
+        int icon=profileLiked?R.drawable.media_like_active:R.drawable.media_like;
+        action.updateDrawable(0,icon,icon);action.supportsLoading=false;action.isLoading=profileLikeBusy;
     }
 
     public void startAnimatedActions() {
@@ -729,6 +969,14 @@ public class ProfileActionsView extends View {
     private void applyVisibleActions() {
         if (isApplying) return;
         if (mode == MODE_MY_PROFILE) {
+            Action like = find(KEY_PROFILE_LIKE);
+            if (allAvailableActions.contains(KEY_PROFILE_LIKE) && like == null) {
+                int position = actions.size();
+                for (int i = 0; i < actions.size(); i++) if (actions.get(i).key == KEY_SETTINGS) { position = i + 1; break; }
+                actions.add(position, getOrCreate(KEY_PROFILE_LIKE));
+            } else if (!allAvailableActions.contains(KEY_PROFILE_LIKE)) {
+                actions.removeIf(action -> action.key == KEY_PROFILE_LIKE);
+            }
             if (org.telegram.messenger.DevGramConfig.iosProfile && find(KEY_MORE) == null) {
                 actions.add(getOrCreate(KEY_MORE)); // «...» последней в ряду
             }
@@ -797,6 +1045,7 @@ public class ProfileActionsView extends View {
                 break;
         }
 
+        if(mode==MODE_USER||mode==MODE_BOT)insertIfAvailable(out,KEY_PROFILE_LIKE);
         if (org.telegram.messenger.DevGramConfig.iosProfile && find(out, KEY_MORE) == null) {
             out.add(getOrCreate(KEY_MORE)); // «...» последней в ряду (iOS-профиль)
         }
@@ -862,6 +1111,8 @@ public class ProfileActionsView extends View {
         }
 
         switch (key) {
+            case KEY_PROFILE_LIKE:
+                newAction=new Action();updateProfileLike(newAction);break;
             case KEY_MESSAGE:
                 newAction = new Action(ActionButton.MESSAGE);
                 break;
@@ -1029,6 +1280,7 @@ public class ProfileActionsView extends View {
 
     private class Action {
         int key;
+        boolean swiftgramPlay;
 
         private final ButtonBounce bounce = new ButtonBounce(ProfileActionsView.this);
         final RectF prevRect = new RectF();
@@ -1044,6 +1296,20 @@ public class ProfileActionsView extends View {
         private RLottieDrawable drawableAnimated;
         private Text text;
         private float textScale = 1.0f;
+
+        // Material 3
+        private CharSequence title;
+        private float labelTopOffset;
+        private float labelFitWidth = -1f;
+        private float pressProgress;
+        private SpringAnimation pressSpring;
+        private Drawable rippleDrawable;
+        private int rippleColor;
+        private float containerRadius;
+        private float containerRadiusInView;
+        private final RectF container = new RectF();
+        private final RectF containerInView = new RectF();
+        private final Matrix layoutMatrix = new Matrix();
 
         public void setBounds(int l, int t, int r, int b) {
             bounds.set(l, t, r, b);
@@ -1063,6 +1329,17 @@ public class ProfileActionsView extends View {
         }
 
         public void setText(CharSequence cs) {
+            if (key == KEY_MORE && org.telegram.messenger.DevGramSwiftgramDesign.section("profiles")) cs = org.telegram.messenger.DevGramLocale.getString(R.string.DevGramProfileActionsMore);
+            this.title = cs;
+            if (org.telegram.messenger.DevGramSwiftgramDesign.section("profiles")) {
+                this.text = new Text(cs.toString().toLowerCase(java.util.Locale.ROOT), 11, android.graphics.Typeface.DEFAULT);
+                return;
+            }
+            if (material3) {
+                this.text = ProfileActionsUiHelper.createLabel(cs);
+                this.labelFitWidth = -1f;
+                return;
+            }
             this.text = new Text(cs, 11, AndroidUtilities.bold())
                 .multiline(3)
                 .align(Layout.Alignment.ALIGN_CENTER);
@@ -1223,19 +1500,83 @@ public class ProfileActionsView extends View {
         }
 
         public float getScale() {
+            if (material3) {
+                return 1f;
+            }
             return bounce.getScale(0.04f);
+        }
+
+        void setPressed(boolean pressed, float x, float y) {
+            bounce.setPressed(pressed);
+            if (!material3) {
+                return;
+            }
+            if (pressSpring == null) {
+                pressSpring = ProfileActionsUiHelper.createPressSpring(this, PRESS_PROGRESS);
+            }
+            pressSpring.animateToFinalPosition(pressed ? 1f : 0f);
+            if (rippleDrawable != null) {
+                if (pressed) {
+                    rippleDrawable.setHotspot(x, y);
+                    rippleDrawable.setState(new int[]{android.R.attr.state_pressed, android.R.attr.state_enabled});
+                } else {
+                    rippleDrawable.setState(new int[0]);
+                }
+            }
+        }
+
+        void setPressProgress(float value) {
+            pressProgress = value;
+            invalidate();
+        }
+
+        Drawable getRippleDrawable(int color) {
+            if (rippleDrawable == null) {
+                rippleDrawable = Theme.createRadSelectorDrawable(0, color, 0, 0);
+                rippleDrawable.setCallback(ProfileActionsView.this);
+            }
+            if (rippleColor != color && rippleDrawable instanceof RippleDrawable) {
+                rippleColor = color;
+                ((RippleDrawable) rippleDrawable).setColor(ColorStateList.valueOf(color));
+            }
+            return rippleDrawable;
+        }
+
+        // Пилюля фиксированной высоты наверху колонки; при появлении/удалении кнопки — масштаб.
+        void updateMaterial3Layout(float fraction) {
+            final float cx = rect.centerX();
+            final RectF base = isDeleting ? from : isOpening ? to : rect;
+            final float width = base.width();
+            container.set(cx - width / 2f, top, cx + width / 2f, top + ProfileActionsUiHelper.getContainerHeight());
+            containerRadius = ProfileActionsUiHelper.getCornerRadius(pressProgress);
+            final float scale = width <= 0 || !(isDeleting || isOpening) ? 1f : Utilities.clamp01(rect.width() / width);
+            layoutMatrix.setScale(scale, scale, cx, top + targetHeight / 2f);
+            layoutMatrix.postScale(fraction, fraction, cx, top);
+            layoutMatrix.mapRect(containerInView, container);
+            containerRadiusInView = containerRadius * scale * fraction;
+        }
+
+        void fitLabel(float width) {
+            if (labelFitWidth != width) {
+                labelFitWidth = width;
+                textScale = ProfileActionsUiHelper.fitLabel(text, title, width);
+                labelTopOffset = ProfileActionsUiHelper.getLabelTopOffset(text);
+            }
         }
 
         public void update(ActionButton button) {
             updateDrawable(0, button.filledIcon, button.outlineIcon);
-            setText(getString(button.title));
+            setText(org.telegram.messenger.DevGramLocale.getString(button.title));
         }
 
         @SuppressLint("UseCompatLoadingForDrawables")
         public void updateDrawable(@RawRes int animatedRes, @DrawableRes int filledRes, @DrawableRes int outlineRes) {
+            if (org.telegram.messenger.DevGramSwiftgramDesign.section("profiles")) {
+                swiftgramPlay = animatedRes != 0;
+                animatedRes = 0;
+            }
             if (animatedRes != 0) {
-                RLottieDrawable drawable = new RLottieDrawable(animatedRes, String.valueOf(animatedRes),
-                    dp(56), dp(56), false, null);
+                RLottieDrawable drawable = new RLottieDrawable(animatedRes, dp(56), dp(56), false, null);
                 drawable.setMasterParent(ProfileActionsView.this);
                 drawable.start();
                 drawableAnimated = drawable;
@@ -1247,6 +1588,11 @@ public class ProfileActionsView extends View {
 
             checkBounds();
         }
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        if (swiftgramIcons != null) { swiftgramIcons.release(); swiftgramIcons = null; }
+        super.onDetachedFromWindow();
     }
 
     public enum ActionButton {
@@ -1269,7 +1615,7 @@ public class ProfileActionsView extends View {
         EDIT_USERNAME(R.string.ProfileActionsEditUsername, R.drawable.filled_profile_edit_24, R.drawable.outline_profile_edit_24),
         EDIT_INFO(R.string.ProfileActionsEditInfo, R.drawable.filled_profile_edit_24, R.drawable.outline_profile_edit_24),
         SETTINGS(R.string.Settings, R.drawable.filled_profile_settings, R.drawable.outline_profile_settings),
-        MORE(R.string.AccDescrMoreOptions, R.drawable.ic_ab_other, R.drawable.ic_ab_other),;
+        MORE(R.string.DevGramProfileActionsMore, R.drawable.ic_ab_other, R.drawable.ic_ab_other),;
 
         final @StringRes int title;
         final @DrawableRes int filledIcon;
@@ -1326,6 +1672,7 @@ public class ProfileActionsView extends View {
                         info.setClassName(android.widget.Button.class.getName());
 
                         info.setText(action.text.getText());
+                        if(action.key==KEY_PROFILE_LIKE){info.setSelected(profileLiked);info.setContentDescription(org.telegram.messenger.DevGramLocale.text(profileLiked?"Убрать лайк профилю":"Нравится профиль")+(profileLikes<0?"":": "+profileLikes));}
 
                         Rect parentBounds = new Rect(
                                 (int) action.rect.left,

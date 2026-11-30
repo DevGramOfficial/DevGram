@@ -20,6 +20,7 @@
 #include <string>
 #include <cinttypes>
 #include "ConnectionsManager.h"
+#include "DownloadRequestBudget.h"
 #include "FileLog.h"
 #include "EventObject.h"
 #include "MTProtoScheme.h"
@@ -43,6 +44,7 @@ jmethodID jclass_ByteBuffer_allocateDirect = nullptr;
 #endif
 
 static bool done = false;
+static constexpr int32_t MAX_CAPTCHA_CHECKS = 5;
 
 ConnectionsManager::ConnectionsManager(int32_t instance) {
     instanceNum = instance;
@@ -233,7 +235,7 @@ void ConnectionsManager::select() {
             lastPushPingTime = now;
             uint8_t offset;
             RAND_bytes(&offset, 1);
-            nextPingTimeOffset = 60000 * 3 + (offset % 40) - 20;
+            nextPingTimeOffset = (useWebSocket && !isWebSocketSuppressed() ? 60000 : 60000 * 3) + (offset % 40) - 20;
             if (datacenter != nullptr) {
                 sendPing(datacenter, true);
             }
@@ -806,7 +808,8 @@ void ConnectionsManager::onConnectionConnected(Connection *connection) {
             if (networkPaused && lastPauseTime != 0) {
                 lastPauseTime = getCurrentTimeMonotonicMillis();
             }
-            processRequestQueue(connection->getConnectionType(), datacenter->getDatacenterId());
+            processRequestQueue(connectionType, datacenter->getDatacenterId(),
+                                connectionType == ConnectionTypeDownload ? connection : nullptr);
         }
     }
 }
@@ -1044,6 +1047,17 @@ TLObject *ConnectionsManager::getRequestWithMessageId(int64_t messageId) {
 }
 
 TLObject *ConnectionsManager::TLdeserialize(TLObject *request, uint32_t bytes, NativeByteBuffer *data) {
+    if (deserializeDepth >= MAX_DESERIALIZE_DEPTH) {
+        if (LOGS_ENABLED) DEBUG_E("too deep nesting in deserialize");
+        return nullptr;
+    }
+    deserializeDepth++;
+    TLObject *object = TLdeserializeInternal(request, bytes, data);
+    deserializeDepth--;
+    return object;
+}
+
+TLObject *ConnectionsManager::TLdeserializeInternal(TLObject *request, uint32_t bytes, NativeByteBuffer *data) {
     bool error = false;
     uint32_t position = data->position();
     uint32_t constructor = data->readUint32(&error);
@@ -1065,6 +1079,10 @@ TLObject *ConnectionsManager::TLdeserialize(TLObject *request, uint32_t bytes, N
             auto apiRequest = dynamic_cast<TL_api_request *>(request);
             if (apiRequest != nullptr) {
                 object = apiRequest->deserializeResponse(data, bytes, instanceNum, error);
+                if (object != nullptr && error) {
+                    delete object;
+                    object = nullptr;
+                }
                 if (LOGS_ENABLED) DEBUG_D("api request constructor 0x%x, don't parse", constructor);
             } else {
                 object = request->deserializeResponse(data, constructor, instanceNum, error);
@@ -1109,7 +1127,10 @@ void ConnectionsManager::processServerResponse(TLObject *message, int64_t messag
             for (auto & runningRequest : runningRequests) {
                 Request *request = runningRequest.get();
                 Datacenter *requestDatacenter = getDatacenterWithId(request->datacenterId);
-                if (request->messageId < response->first_msg_id && request->connectionType & connection->getConnectionType() && requestDatacenter != nullptr && requestDatacenter->getDatacenterId() == datacenter->getDatacenterId()) {
+                // A new download session says nothing about requests on sibling sockets.
+                bool sameDownloadConnection = connection->getConnectionType() != ConnectionTypeDownload ||
+                                              (request->connectionType >> 16) == connection->getConnectionNum();
+                if (sameDownloadConnection && request->messageId < response->first_msg_id && request->connectionType & connection->getConnectionType() && requestDatacenter != nullptr && requestDatacenter->getDatacenterId() == datacenter->getDatacenterId()) {
                     if (LOGS_ENABLED) DEBUG_D("clear request %p - %s", request->rawRequest, typeid(*request->rawRequest).name());
                     request->clear(true);
                 }
@@ -1332,7 +1353,7 @@ void ConnectionsManager::processServerResponse(TLObject *message, int64_t messag
                             if (delegate != nullptr) {
                                 delegate->onIntegrityCheckClassic(instanceNum, request->requestToken, project, nonce);
                             }
-                        } else if (error->error_code == 403 && error->error_message.find(captchaCheck) != std::string::npos) {
+                        } else if (error->error_code == 403 && error->error_message.find(captchaCheck) != std::string::npos && request->captchaCheckGeneration < MAX_CAPTCHA_CHECKS && delegate != nullptr) {
                             discardResponse = true;
                             std::string err = error->error_message;
                             int index = err.find('_', captchaCheck.size());
@@ -1340,10 +1361,11 @@ void ConnectionsManager::processServerResponse(TLObject *message, int64_t messag
                             std::string key_id = err.substr(captchaCheck.size() + action.size() + 2, err.size() - (captchaCheck.size() + action.size() + 1));
                             request->awaitingIntegrityCheck = false;
                             request->awaitingCaptchaCheck = true;
+                            request->captchaCheckGeneration++;
                             request->startTime = 0;
                             request->startTimeMillis = 0;
                             if (delegate != nullptr) {
-                                delegate->onCaptchaCheck(instanceNum, request->requestToken, action, key_id);
+                                delegate->onCaptchaCheck(instanceNum, request->requestToken, request->captchaCheckGeneration, action, key_id);
                             }
                         } else {
                             bool failServerErrors = (request->requestFlags & RequestFlagFailOnServerErrors) == 0 || processEvenFailed;
@@ -2232,34 +2254,57 @@ void ConnectionsManager::receivedIntegrityCheckClassic(int32_t requestToken, std
     });
 }
 
-void ConnectionsManager::receivedCaptchaResult(int32_t requestTokensCount, int32_t* requestTokens, std::string token) {
-    scheduleTask([&, requestTokensCount, requestTokens, token] {
-        for (int i = 0; i < requestTokensCount; ++i) {
-            auto requestToken = requestTokens[i];
-            for (auto iter = runningRequests.begin(); iter != runningRequests.end(); iter++) {
-                Request *request = iter->get();
-                if (requestToken != 0 && request->requestToken == requestToken) {
-                    auto invoke = new invokeWithReCaptcha();
-                    invoke->token = token;
-                    invoke->query = std::move(request->rpcRequest);
-                    request->rpcRequest = std::unique_ptr<invokeWithReCaptcha>(invoke);
-                    request->serializedLength = request->rpcRequest->getObjectSize();
+// Remove previous captcha tokens, including those inside other owned RPC wrappers.
+// Drop cached compression when inspecting its original request: its bytes contain old tokens.
+static void removeCaptchaWrappers(std::unique_ptr<TLObject> &rpcRequest) {
+    auto *query = &rpcRequest;
+    while (*query != nullptr) {
+        if (auto captcha = dynamic_cast<invokeWithReCaptcha *>(query->get())) {
+            auto inner = std::move(captcha->query);
+            *query = std::move(inner);
+        } else if (auto packed = dynamic_cast<TL_gzip_packed *>(query->get())) {
+            if (packed->originalRequest == nullptr) {
+                break;
+            }
+            auto inner = std::move(packed->originalRequest);
+            *query = std::move(inner);
+        } else if (auto integrity = dynamic_cast<invokeWithGooglePlayIntegrity *>(query->get())) {
+            query = &integrity->query;
+        } else if (auto layer = dynamic_cast<invokeWithLayer *>(query->get())) {
+            query = &layer->query;
+        } else if (auto init = dynamic_cast<initConnection *>(query->get())) {
+            query = &init->query;
+        } else {
+            break;
+        }
+    }
+}
 
-                    request->awaitingCaptchaCheck = false;
-                    request->requestFlags &=~ RequestFlagFailOnServerErrors;
-
-                    if (LOGS_ENABLED) DEBUG_D("account%d: received captcha result token, wrapping %s", instanceNum, token.c_str());
-
-                    processRequestQueue(request->connectionType, request->datacenterId);
-
-                    return;
-                }
+void ConnectionsManager::receivedCaptchaResult(int32_t requestToken, int32_t generation, std::string token) {
+    scheduleTask([this, requestToken, generation, token] {
+        for (auto &runningRequest : runningRequests) {
+            Request *request = runningRequest.get();
+            if (requestToken == 0 || request->requestToken != requestToken) {
+                continue;
+            }
+            if (request->cancelled || request->completed || !request->awaitingCaptchaCheck ||
+                    request->captchaCheckGeneration != generation) {
+                return;
             }
 
-            if (LOGS_ENABLED) DEBUG_E("account%d: received captcha result token but no request %d found", instanceNum, requestToken);
-        }
+            removeCaptchaWrappers(request->rpcRequest);
+            auto invoke = new invokeWithReCaptcha();
+            invoke->token = token;
+            invoke->query = std::move(request->rpcRequest);
+            request->rpcRequest = std::unique_ptr<invokeWithReCaptcha>(invoke);
+            request->serializedLength = request->rpcRequest->getObjectSize();
+            request->awaitingCaptchaCheck = false;
+            request->requestFlags &= ~RequestFlagFailOnServerErrors;
 
-        delete[] requestTokens;
+            if (LOGS_ENABLED) DEBUG_D("account%d: received captcha result for request %d, generation %d", instanceNum, requestToken, generation);
+            processRequestQueue(request->connectionType, request->datacenterId);
+            return;
+        }
     });
 }
 
@@ -2435,7 +2480,12 @@ inline void addMessageToDatacenter(uint32_t datacenterId, NetworkMessage *networ
 #define MAX_DOWNLOAD_REQUESTS 16 * 2
 #define MAX_UPLOAD_REQUESTS 10 * 3
 
-void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t dc) {
+static uint32_t getDownloadSize(Request *request) {
+    auto apiRequest = dynamic_cast<TL_api_request *>(request->rawRequest);
+    return apiRequest != nullptr ? apiRequest->downloadSize : 0;
+}
+
+void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t dc, Connection *connectedDownload) {
     genericMessagesToDatacenters.clear();
     genericMediaMessagesToDatacenters.clear();
     tempMessagesToDatacenters.clear();
@@ -2574,7 +2624,10 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
 
         uint32_t requestConnectionType = request->connectionType & 0x0000ffff;
 
-        bool forceThisRequest = (connectionTypes & requestConnectionType) && requestDatacenter->getDatacenterId() == dc;
+        // Opening one download socket must not resend requests on its siblings.
+        // Salt/session recovery calls without a socket still apply to the whole DC.
+        bool forceThisRequest = (connectionTypes & requestConnectionType) && requestDatacenter->getDatacenterId() == dc &&
+                                (connectedDownload == nullptr || connection == connectedDownload);
 
         if (typeInfo == typeid(TL_get_future_salts)) {
             if (request->messageId != 0) {
@@ -2690,6 +2743,16 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
             }
         }
         iter++;
+    }
+
+    // Snapshot after retries/migrations, which can remove or requeue requests.
+    // No persistent reservations to leak on cancellation or DC changes.
+    DownloadRequestBudget downloadBudget(currentUserPremium);
+    for (const auto &request : runningRequests) {
+        if (!request->cancelled && (request->connectionType & 0xffff) == ConnectionTypeDownload) {
+            uint32_t datacenterId = request->datacenterId == DEFAULT_DATACENTER_ID ? currentDatacenterId : request->datacenterId;
+            downloadBudget.account(datacenterId, (request->requestFlags & RequestFlagSmallDownload) != 0, getDownloadSize(request.get()));
+        }
     }
 
     Connection *genericConnection = nullptr;
@@ -2818,7 +2881,9 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
 
         Connection *connection = requestDatacenter->getConnectionByType(request->connectionType, true, canUseUnboundKey);
 
-        if (request->connectionType & ConnectionTypeGeneric && connection->getConnectionToken() == 0) {
+        // Keep budgeted chunks queued until the socket is ready. Otherwise they
+        // are buffered here and then sent again by onConnectionConnected.
+        if (((request->connectionType & ConnectionTypeGeneric) || getDownloadSize(request) != 0) && connection->getConnectionToken() == 0) {
             iter++;
             continue;
         }
@@ -2849,6 +2914,15 @@ void ConnectionsManager::processRequestQueue(uint32_t connectionTypes, uint32_t 
                         DEBUG_D("skip queue, token = %d: download type: network unavailable", request->requestToken);
                     continue;
                 }
+                uint32_t bytes = getDownloadSize(request);
+                if (bytes != 0) {
+                    if (!downloadBudget.acquire(datacenterId, (request->requestFlags & RequestFlagSmallDownload) != 0, bytes)) {
+                        iter++;
+                        continue;
+                    }
+                    break;
+                }
+                // Non-opted-in requests retain the original count-based scheduling.
                 int max;
                 if (request->isCancelRequest()) {
                     max = MAX_DOWNLOAD_REQUESTS_CANCELS;
@@ -3753,11 +3827,7 @@ void ConnectionsManager::setWebSocketConfig(bool value, std::string userDomain, 
         useWebSocket = value;
         webSocketUserDomain = userDomain;
         webSocketDomainPool = pool;
-        webSocketDcDomain.clear();
-        webSocketDomainCooldownUntil.clear();
-        webSocketDomainStrikes.clear();
-        webSocketConsecutiveFailures = 0;
-        webSocketSuppressedUntil = 0;
+        resetWebSocketHealth();
         if (LOGS_ENABLED) DEBUG_D("websocket transport %s, %d pool domains, user domain '%s'", value ? "enabled" : "disabled", (int) pool.size(), userDomain.c_str());
         if (!endpointChanged) {
             return;
@@ -3773,14 +3843,35 @@ void ConnectionsManager::setWebSocketConfig(bool value, std::string userDomain, 
     });
 }
 
-std::string ConnectionsManager::getWebSocketDomainForDc(uint32_t datacenterId) {
+static int64_t webSocketEscalatedCooldown(int32_t strikes) {
+    int64_t cooldown = 45000;
+    for (int32_t i = 1; i < strikes && cooldown < 300000; i++) {
+        cooldown *= 2;
+    }
+    return cooldown > 300000 ? 300000 : cooldown;
+}
+
+bool ConnectionsManager::webSocketMediaDirectDash1Available(uint32_t datacenterId) {
+    if (!webSocketUserDomain.empty()) {
+        return false;
+    }
+    auto it = webSocketDirectDash1Cooldown.find(datacenterId);
+    return it == webSocketDirectDash1Cooldown.end() || it->second <= getCurrentTimeMonotonicMillis();
+}
+
+std::string ConnectionsManager::getWebSocketDomainForDc(uint32_t datacenterId, bool isMedia) {
     if (!webSocketUserDomain.empty()) {
         return webSocketUserDomain;
+    }
+    int64_t now = getCurrentTimeMonotonicMillis();
+    uint32_t slot = datacenterId * 2 + (isMedia ? 1 : 0);
+    auto directCooldown = webSocketDirectCooldownUntil.find(slot);
+    if (directCooldown == webSocketDirectCooldownUntil.end() || directCooldown->second <= now) {
+        return "";
     }
     if (webSocketDomainPool.empty()) {
         return "";
     }
-    int64_t now = getCurrentTimeMonotonicMillis();
     auto current = webSocketDcDomain.find(datacenterId);
     if (current != webSocketDcDomain.end()) {
         auto cooldown = webSocketDomainCooldownUntil.find(current->second);
@@ -3808,36 +3899,71 @@ std::string ConnectionsManager::getWebSocketDomainForDc(uint32_t datacenterId) {
     return picked;
 }
 
-void ConnectionsManager::markWebSocketDomainResult(uint32_t datacenterId, std::string domain, bool success) {
+void ConnectionsManager::markWebSocketDomainResult(uint32_t datacenterId, bool isMedia, std::string domain, bool dash1, bool success) {
+    uint32_t slot = datacenterId * 2 + (isMedia ? 1 : 0);
     if (success) {
         webSocketConsecutiveFailures = 0;
         webSocketSuppressedUntil = 0;
-        if (!domain.empty()) {
-            webSocketDomainCooldownUntil.erase(domain);
-            webSocketDomainStrikes.erase(domain);
+        if (webSocketUserDomain.empty()) {
+            if (domain.empty()) {
+                webSocketDirectCooldownUntil.erase(slot);
+                webSocketDirectStrikes.erase(slot);
+            } else {
+                webSocketDomainCooldownUntil.erase(domain);
+                webSocketDomainStrikes.erase(domain);
+            }
+            if (dash1) {
+                webSocketDirectDash1Cooldown.erase(datacenterId);
+                webSocketDirectDash1Strikes.erase(datacenterId);
+            }
         }
         return;
     }
-    if (!domain.empty() && webSocketUserDomain.empty()) {
-        int32_t strikes = ++webSocketDomainStrikes[domain];
-        int64_t cooldown = 45000;
-        for (int32_t i = 1; i < strikes && cooldown < 300000; i++) {
-            cooldown *= 2;
+    if (webSocketUserDomain.empty()) {
+        if (domain.empty() && dash1) {
+            int32_t strikes = ++webSocketDirectDash1Strikes[datacenterId];
+            int64_t cooldown = webSocketEscalatedCooldown(strikes);
+            webSocketDirectDash1Cooldown[datacenterId] = getCurrentTimeMonotonicMillis() + cooldown;
+            if (LOGS_ENABLED) DEBUG_D("websocket dc%u media-1 direct cooldown %lld ms (strike %d)", datacenterId, (long long) cooldown, strikes);
+            return;
         }
-        if (cooldown > 300000) {
-            cooldown = 300000;
+        if (domain.empty()) {
+            int32_t strikes = ++webSocketDirectStrikes[slot];
+            int64_t cooldown = webSocketEscalatedCooldown(strikes);
+            webSocketDirectCooldownUntil[slot] = getCurrentTimeMonotonicMillis() + cooldown;
+            if (LOGS_ENABLED) DEBUG_D("websocket dc%u%s direct cooldown %lld ms (strike %d)", datacenterId, isMedia ? " media" : "", (long long) cooldown, strikes);
+        } else {
+            int64_t now = getCurrentTimeMonotonicMillis();
+            auto existingCooldown = webSocketDomainCooldownUntil.find(domain);
+            if (existingCooldown == webSocketDomainCooldownUntil.end() || existingCooldown->second <= now) {
+                int32_t strikes = ++webSocketDomainStrikes[domain];
+                int64_t cooldown = webSocketEscalatedCooldown(strikes);
+                webSocketDomainCooldownUntil[domain] = now + cooldown;
+                if (LOGS_ENABLED) DEBUG_D("websocket domain %s cooldown %lld ms (strike %d)", domain.c_str(), (long long) cooldown, strikes);
+            }
+            auto current = webSocketDcDomain.find(datacenterId);
+            if (current != webSocketDcDomain.end() && current->second == domain) {
+                webSocketDcDomain.erase(current);
+            }
         }
-        webSocketDomainCooldownUntil[domain] = getCurrentTimeMonotonicMillis() + cooldown;
-        auto current = webSocketDcDomain.find(datacenterId);
-        if (current != webSocketDcDomain.end() && current->second == domain) {
-            webSocketDcDomain.erase(current);
-        }
-        if (LOGS_ENABLED) DEBUG_D("websocket domain %s cooldown %lld ms (strike %d)", domain.c_str(), (long long) cooldown, strikes);
     }
-    if (++webSocketConsecutiveFailures >= 6) {
+    bool directProbeWithPoolAvailable = domain.empty() && webSocketUserDomain.empty() && !webSocketDomainPool.empty();
+    if (!directProbeWithPoolAvailable && ++webSocketConsecutiveFailures >= 6) {
         webSocketSuppressedUntil = getCurrentTimeMonotonicMillis() + 60000;
         if (LOGS_ENABLED) DEBUG_D("websocket suppressed, falling back to tcp for 60s (%d consecutive failures)", webSocketConsecutiveFailures);
     }
+}
+
+void ConnectionsManager::resetWebSocketHealth() {
+    webSocketDcDomain.clear();
+    webSocketDomainCooldownUntil.clear();
+    webSocketDomainStrikes.clear();
+    webSocketDirectCooldownUntil.clear();
+    webSocketDirectStrikes.clear();
+    webSocketDirectDash1Cooldown.clear();
+    webSocketDirectDash1Strikes.clear();
+    webSocketConsecutiveFailures = 0;
+    webSocketSuppressedUntil = 0;
 }
 
 bool ConnectionsManager::isWebSocketSuppressed() {
@@ -3939,9 +4065,14 @@ void ConnectionsManager::pauseNetwork() {
 
 void ConnectionsManager::setNetworkAvailable(bool value, int32_t type, bool slow) {
     scheduleTask([&, value, type, slow] {
+        bool networkPathChanged = currentNetworkType != type || (!networkAvailable && value);
         networkAvailable = value;
         currentNetworkType = type;
         networkSlow = slow;
+        if (useWebSocket && networkPathChanged) {
+            resetWebSocketHealth();
+            if (LOGS_ENABLED) DEBUG_D("websocket health reset after network change");
+        }
         if (!networkAvailable) {
             connectionState = ConnectionStateWaitingForNetwork;
         } else {
